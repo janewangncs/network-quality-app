@@ -49,8 +49,9 @@ def run_query(sql: str) -> pd.DataFrame:
     status = response.status
     if status.error:
         raise RuntimeError(status.error.message)
-    if status.state != "SUCCEEDED":
-        raise RuntimeError(f"Statement ended in state {status.state}.")
+    state = getattr(status.state, "value", status.state)
+    if state != "SUCCEEDED":
+        raise RuntimeError(f"Statement ended in state {state}.")
     result = response.result
     columns = [c.name for c in result.columns] if result else []
     rows = [list(r) for r in result.data_array] if result else []
