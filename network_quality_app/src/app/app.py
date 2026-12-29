@@ -44,7 +44,7 @@ def run_query(sql: str) -> pd.DataFrame:
     if not WAREHOUSE_ID:
         raise RuntimeError("DATABRICKS_WAREHOUSE_ID is not configured in app.yaml.")
     response = get_client().statement_execution.execute_statement(
-        sql=sql, warehouse_id=WAREHOUSE_ID, wait_timeout="50s"
+        sql, warehouse_id=WAREHOUSE_ID, wait_timeout="50s"
     )
     status = response.status
     if status.error:
