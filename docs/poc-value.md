@@ -24,7 +24,8 @@ The most important step is bringing the data **into Databricks first**. Once app
 - **Unity Catalog is the single access point**: catalog → schema → table permissions, with least-privilege grants per app service principal (schema-scoped `SELECT`, `USE CATALOG` / `USE SCHEMA`, warehouse `CAN_USE`).
 - **Lineage is automatic**: the Lineage tab shows the flow from raw tables through the pipeline to dashboards and apps — the impact of any schema change is visible before it is made.
 - **Auditable**: access runs through platform authentication and is recorded in system tables; there is no ungoverned side door.
-- **Consistent semantics**: V1 (batch) and V2 (real-time) expose the same school/classroom/AP model, so consumers see one coherent data layer regardless of freshness.
+- **Consistent semantics**: V1 (batch) and V3 (real-time) expose the same school/classroom/AP model and the same six-step operational story flow (Overview → Location → Service impact → Investigation → Priority → Outcome), so consumers see one coherent data layer regardless of freshness.
+- **Ops-ready answers, not raw charts**: both apps walk the same operational story — are services at risk → where → what may be affected → what changed at the same time → where to act first → did the action help — with evidence, confidence, suggested owner and next action on every issue card.
 - **Governed delivery too**: apps are Git-backed with mandatory deploy from `main`, and deployment security scanning runs on every push.
 
 ## Evidence summary

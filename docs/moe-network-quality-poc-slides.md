@@ -32,8 +32,8 @@ Answering *"are the schools with the worst connectivity also the ones raising th
 - One governed view across every school, classroom and AP — no stitching across five systems
 - See degradation as it happens on a live 15-second view, not in tomorrow's report
 - Correlate service-desk incidents with latency and loss around open & resolve times — understand what happened, where and when, in minutes instead of days
-- Availability and capacity by school and AP show where to act first
-- Same measures in batch (30-day trends) and live (operations) — one data layer, every time horizon
+- A ranked priority queue shows where to act first — incident impact, scope, severity and evidence in one work list with a suggested owner
+- Same six-step operational story in batch (30-day trends) and live (operations) — one data layer, every time horizon
 
 ---
 
@@ -83,29 +83,44 @@ Full diagrams: `docs/architecture.md`
 
 ---
 
+# The operational data story
+
+Both apps follow one six-step flow, from risk to remediation:
+
+1. **Overview** — are services at risk?
+2. **Location** — where is the issue?
+3. **Service impact** — incidents, plus aggregate platform usage read as exposure
+4. **Investigation** — shared latency / loss / disconnect timeline, AP records with lifecycle context, suggested owner
+5. **Priority** — ranked work queue with evidence, confidence, owner and next action
+6. **Outcome** — before / during / after remediation: close, monitor or escalate
+
+A freshness banner separates **current telemetry** from **delayed usage reports**; missing telemetry stays **unknown**.
+
+---
+
 # What is running today
 
 - **AI/BI dashboard** — MOE Network Quality by School and Classroom
-- **V1 batch app** — 30-day history: Overview, Classrooms, Availability & Capacity, Incidents, AP Health + classroom drill-down
-- **V3 live app** — the 15-second live stream, now with **Availability & Capacity** and **Incidents** tabs: rolling windows, shareable classroom links, AP utilisation, incident correlation
+- **V1 batch app** — 30-day history structured as the six-step story: Overview, Location, Service impact, Investigation, Priority, Outcome
+- **V3 live app** — the same story on a 15-second rolling live view: shared timelines, ranked priority queue, before/during/after outcomes
 - **SQL alert** — health rate below 40% evaluated every 5 minutes
 - **Incidents table** — ServiceNow-style incidents correlated in both apps
 
 ---
 
-# The measures in the apps
+# The story in the apps
 
-- **Availability** — reachable-interval % overall and by school (no disconnects, no DNS failures)
-- **Capacity** — utilisation vs theoretical max: top sites, hourly / per-minute trend, top-10 APs
-- **Connectivity quality** — latency and packet-loss trends by school, area and classroom
-- **Incident correlation** — pick an incident, see latency/loss around open & resolve times with markers, during-incident vs baseline KPIs
+- **Status & freshness** — review-now / watch / OK per site, with a freshness banner separating current telemetry from delayed usage reports
+- **Service impact** — incidents plus Teams / Classroom usage as exposure (usage = exposure, not confirmed impact)
+- **Investigation** — pick an incident: latency / loss / disconnects around open & resolve times, during-incident vs baseline, APs with lifecycle and warranty context, suggested owner
+- **Priority & outcome** — ranked work queue with issue cards (evidence, confidence, owner, next action); before / during / after availability, latency and loss
 
 ---
 
 # Batch and live, one data layer
 
 - **V1 (batch)** — 30-day hourly history for trends, reporting and analysis
-- **V3 (live)** — the same interface on a rolling window, auto-refreshing every 15 seconds for operations, plus availability, capacity and incident correlation
+- **V3 (live)** — the same six-step story on a rolling window, auto-refreshing every 15 seconds for operations
 
 Same governed tables, same measures, two time horizons.
 

@@ -2,8 +2,14 @@
 
 Three layers share one GitHub repo and one SQL warehouse:
 
-- **V1 (batch)** — seeded synthetic telemetry, written once as Delta tables, consumed by an AI/BI dashboard and a Streamlit app (Overview / Classrooms / AP Health / **ICT & Cloud Services**).
-- **V3 (real-time; supersedes v2)** — a continuously running Lakeflow Spark Declarative Pipeline streams new synthetic events into a live streaming table, consumed by a second Streamlit app that auto-refreshes every 15 seconds. V3 = the v2 live app plus **Availability & Capacity**, **Incidents** and **ICT & Cloud Services** tabs; the pipeline also enriches every live event with asset lifecycle context (`telemetry_live_assets`, stream-static join to the Nexonius inventory).
+- **V1 (batch)** — seeded synthetic telemetry, written once as Delta tables, consumed by an AI/BI dashboard and a Streamlit app structured as a six-step operational data story (see below).
+- **V3 (real-time; supersedes v2)** — a continuously running Lakeflow Spark Declarative Pipeline streams new synthetic events into a live streaming table, consumed by a second Streamlit app that auto-refreshes every 15 seconds and follows the same six-step story flow on a rolling live window; the pipeline also enriches every live event with asset lifecycle context (`telemetry_live_assets`, stream-static join to the Nexonius inventory).
+
+### The app story flow (redesigned Dec 2026 per `docs/Data story flow for moe network quality app.docx`)
+
+Both apps share one operational story — **1 Overview** (are services at risk?) → **2 Location** (where is the issue? site list, status, trend, freshness) → **3 Service impact** (service-desk incidents plus aggregate platform usage read as exposure, not confirmed impact) → **4 Investigation** (shared latency / loss / disconnect timeline around an incident, AP records with Nexonius lifecycle & warranty context, suggested owner = school IT admin) → **5 Priority** (ranked work queue with issue cards: last data update, site/zone, tickets, evidence, confidence, owner, next action; an ops lead may override) → **6 Outcome** (before / during / after remediation — close, continue monitoring, or escalate).
+
+Rules baked into both apps: a freshness banner separates **current telemetry** from **delayed daily platform-usage reports**; **missing telemetry stays UNKNOWN** — never read as healthy or as a confirmed outage; status thresholds are scoped per app (poor/fair % of samples — batch review / watch / space 50 / 46 / 60; live 75 / 60 / 75); the priority score weighs incident impact (P1=3, P2=2, P3=1), poor/fair share, degraded APs and connected-client exposure.
 - **Ingestion layer** — brings the five school / ICT sources into Databricks through a governed landing zone: a runnable **files + Auto Loader** lane (vendor-export generator job + `network-quality-ingest` pipeline landing the bronze `raw_network_telemetry_exports` table), plus code-ready templates for the ServiceNow managed connector and the Kafka/Kinesis/Pub/Sub bus lane. **Extended scope**: Microsoft 365, Google Workspace, AWS and Nexonious (see `src/ingestion/README.md`).
 
 ## Ingestion — getting school network & ICT data into Databricks
@@ -60,7 +66,7 @@ The extended scope is not just templates — it runs end to end on synthetic, sc
 - **`nexonius_raw`** — `raw_assets` (360 assets 1:1 with the AP universe) and `raw_asset_lifecycle` (1,348 events).
 - **ServiceNow ITSM via the Auto Loader lane** — CSV day-folders in `network_exports/servicenow/` ingested by `network-quality-ingest` into `raw_servicenow_incidents_exports` (159), `raw_servicenow_service_requests_exports` (289) and `raw_servicenow_kb_usage_exports` (1,350), same exactly-once guarantees.
 - **Live asset context** — the v2/v3 pipeline adds `telemetry_live_assets`: `telemetry_live` broadcast-joined to `raw_assets`, so every live event carries asset id, lifecycle stage and warranty status.
-- **Consumers** — the v1 app's new **ICT & Cloud Services** tab (adoption, device health, Cloud PC, identity, asset lifecycle, asset-to-incident) and the v3 app's new live tab (quality by asset lifecycle stage, warranty comparison, compliance snapshot, support-demand vs Classroom usage).
+- **Consumers** — both apps' story flow consumes the extended scope: Step 3 (Service impact) reads Teams / Google Classroom usage as exposure against incidents; Step 4 (Investigation) enriches AP records with Nexonius `raw_assets` lifecycle stage and warranty end; Step 5 (Priority) ranks sites combining incident impact, degraded APs and connected-client exposure.
 
 Deliberate correlations make the cross-platform story visible in the apps: all 19 `due_for_refresh` assets are degraded APs, ~45% of incidents land on aging assets, and device compliance dips on aging sites.
 
@@ -73,7 +79,7 @@ Deliberate correlations make the cross-platform story visible in the apps: all 1
 | AWS (ServiceNow ITSM, network telemetry, assets) | Incident analytics, root-cause correlation, network service health, asset-to-incident mapping | Incidents, service requests, KB usage, network availability/latency/packet loss, AP status, asset inventory | `moe_network_raw` (`raw_network_*`, `raw_servicenow_*`) |
 | Nexonius | Asset lifecycle, compliance, refresh planning, device-to-user / device-to-site mapping | Asset inventory, ownership, lifecycle stage, warranty, assignment, retirement | `nexonius_raw` (REST pull bronze) |
 
-The cross-platform joins these enable — device-to-site (Nexonious + Intune + AP inventory), asset-to-incident (ServiceNow + lifecycle), root-cause correlation (incidents + telemetry, already shown by the v3 Incidents/Availability tabs), and support-demand vs platform usage — all run through the same warehouse, so the v1/v2/v3 consumers can pick them up without new integration work.
+The cross-platform joins these enable — device-to-site (Nexonious + Intune + AP inventory), asset-to-incident (ServiceNow + lifecycle), root-cause correlation (incidents + telemetry, already shown by the apps' Investigation and Outcome steps), and support-demand vs platform usage — all run through the same warehouse, so the v1/v2/v3 consumers can pick them up without new integration work.
 
 ## Combined overview
 
@@ -126,8 +132,8 @@ flowchart TB
     WH["Serverless SQL Warehouse<br/>c6cca93f659e8186"]
 
     DASH["AI/BI Dashboard<br/>MOE Network Quality by School and Classroom"]
-    APPV1["Streamlit App V1: moe-nq-jane-wang<br/>+ ICT & Cloud Services tab"]
-    APPV2["Streamlit App V3: moe-nq-rt-jane-wang<br/>15s live refresh, rolling windows<br/>+ Availability & Capacity, Incidents,<br/>ICT & Cloud Services tabs<br/>(joins raw APs / schools / incidents / assets)"]
+    APPV1["Streamlit App V1: moe-nq-jane-wang<br/>six-step story flow<br/>Overview → Location → Service impact →<br/>Investigation → Priority → Outcome"]
+    APPV2["Streamlit App V3: moe-nq-rt-jane-wang<br/>15s live refresh, rolling windows,<br/>same six-step story flow<br/>(joins raw APs / schools / incidents / assets)"]
 
     RAW --> WH
     RT --> WH
@@ -160,7 +166,7 @@ flowchart LR
 
     subgraph CONSUMERS["Consumers"]
         DASH["AI/BI Dashboard<br/>MOE Network Quality by School and Classroom"]
-        APP["Streamlit App V1<br/>moe-nq-jane-wang (Databricks Apps)<br/>Overview / Classrooms / AP Health tabs"]
+        APP["Streamlit App V1<br/>moe-nq-jane-wang (Databricks Apps)<br/>six-step story flow: Overview / Location /<br/>Service impact / Investigation / Priority / Outcome"]
     end
 
     SP1["App service principal<br/>(USE CATALOG + SELECT on moe_network_raw,<br/>CAN_USE warehouse)"]
@@ -206,8 +212,8 @@ flowchart LR
     LIVE[("Unity Catalog<br/>workspace.moe_network_rt.telemetry_live")]
 
     WH["Serverless SQL Warehouse"]
-    INC[("raw_service_incidents<br/>ServiceNow-style incidents<br/>(last 24 h)")]
-    APP["Streamlit App V3: moe-nq-rt-jane-wang<br/>streamlit-autorefresh 15s, cache ttl 10s,<br/>windows 5/15/30/60 min · tabs:<br/>Overview / Zones / Classrooms /<br/>Availability & Capacity / Incidents / AP Health"]
+    INC[("raw_service_incidents<br/>ServiceNow-style incidents<br/>(last 7 days)")]
+    APP["Streamlit App V3: moe-nq-rt-jane-wang<br/>streamlit-autorefresh 15s, cache ttl 10s,<br/>windows 5/15/30/60 min · six-step story:<br/>Overview / Location / Service impact /<br/>Investigation / Priority / Outcome"]
     SP2["App service principal<br/>(USE CATALOG + SELECT on moe_network_rt<br/>AND moe_network_raw, CAN_USE warehouse)"]
 
     RATE -->|"streaming append"| SLIVE
@@ -227,8 +233,8 @@ Key points:
 
 - The pipeline is a **streaming table** fed by a rate source; each event is joined (broadcast, stream-static) to the real v1 school/AP universe, so degraded APs and school base latencies carry over.
 - Continuous execution is driven by a **continuous schedule job**, not by the legacy `continuous: true` spec field.
-- The app reads **one denormalized table** (no joins at query time), enabling fast rolling-window KPIs, a per-minute latency trend, worst schools/APs, a live event feed and a last-event liveness banner.
-- **V3 additions** — the Availability & Capacity tab joins `raw_network_access_points` (utilisation vs theoretical max); the Incidents tab joins `raw_service_incidents` + `raw_schools` for last-24h incidents and around-incident telemetry — all through the same warehouse and service-principal grants.
+- The app reads **one denormalized table** (joins only `raw_schools` for the suggested owner, plus the incident and asset tables for the story steps), enabling fast rolling-window KPIs, a per-minute latency trend, worst spaces per site and a data-freshness banner separating live telemetry from delayed usage reports.
+- **Story-step additions** — Step 4 (Investigation) joins `raw_service_incidents` + `raw_schools` (last-7-days incidents) and `nexonius_raw.raw_assets` for AP lifecycle / warranty evidence; Step 6 (Outcome) compares before / during / after telemetry around each resolved incident — all through the same warehouse and service-principal grants.
 
 ## Delivery and deployment
 
