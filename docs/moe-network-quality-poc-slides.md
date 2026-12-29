@@ -25,6 +25,18 @@ Answering *"are the schools with the worst connectivity also the ones raising th
 
 ---
 
+# Business value
+
+**Give IT teams clear visibility into school network quality and help them understand service quality issues more quickly.**
+
+- One governed view across every school, classroom and AP — no stitching across five systems
+- See degradation as it happens on a live 15-second view, not in tomorrow's report
+- Correlate service-desk incidents with latency and loss around open & resolve times — understand what happened, where and when, in minutes instead of days
+- Availability and capacity by school and AP show where to act first
+- Same measures in batch (30-day trends) and live (operations) — one data layer, every time horizon
+
+---
+
 # The data sources
 
 | Source | Example data | Possible analysis |
