@@ -6,6 +6,7 @@ tabs) over the live `telemetry_live` streaming table, auto-refreshing every
 """
 
 import os
+from urllib.parse import urlencode
 
 import pandas as pd
 import plotly.express as px
@@ -100,8 +101,15 @@ with st.sidebar:
     areas = st.multiselect(
         "Area type", sorted(options["area_type"].unique()), placeholder="All area types"
     )
+    qp_window = st.query_params.get("window")
+    try:
+        window_default = (
+            int(qp_window) if qp_window and int(qp_window) in [5, 15, 30, 60] else 15
+        )
+    except (TypeError, ValueError):
+        window_default = 15
     window_min = st.select_slider(
-        "Live window (minutes)", options=[5, 15, 30, 60], value=15
+        "Live window (minutes)", options=[5, 15, 30, 60], value=window_default
     )
 
     st.caption(
@@ -248,18 +256,48 @@ try:
         if not school_list:
             st.caption("No events in the current window — widen the live window or filters.")
         else:
-            dd_school = st.selectbox("School", ["(pick a school)"] + school_list)
+            qp = st.query_params
+            school_options = ["(pick a school)"] + school_list
+            school_default = qp.get("school")
+            school_index = (
+                school_options.index(school_default)
+                if school_default in school_options
+                else 0
+            )
+            dd_school = st.selectbox("School", school_options, index=school_index)
             if dd_school != "(pick a school)":
+                st.query_params.update(school=dd_school, window=str(window_min))
                 loc_df = run_query(
                     f"SELECT DISTINCT t.location_label, t.area_type "
                     f"FROM {TELEMETRY} t WHERE {WHERE} AND t.school_name = {quote(dd_school)} "
                     f"ORDER BY 1"
                 )
                 loc_labels = dict(zip(loc_df["location_label"], loc_df["area_type"]))
+                loc_options = list(loc_labels)
+                loc_default = st.query_params.get("space")
+                loc_index = (
+                    loc_options.index(loc_default) if loc_default in loc_options else 0
+                )
                 dd_loc = st.selectbox(
                     "Classroom / space",
-                    list(loc_labels),
+                    loc_options,
+                    index=loc_index,
                     format_func=lambda v: f"{v} ({loc_labels[v]})",
+                )
+                st.query_params.update(space=dd_loc, window=str(window_min))
+
+                try:
+                    base_url = st.context.url.split("?")[0]
+                except Exception:
+                    base_url = ""
+                if base_url:
+                    share_url = base_url + "?" + urlencode(
+                        {"school": dd_school, "space": dd_loc, "window": window_min}
+                    )
+                    st.code(share_url, language=None)
+                st.caption(
+                    "🔗 Shareable — this link opens straight to the selected school, "
+                    "classroom and live window."
                 )
                 DD_WHERE = (
                     f"{WHERE} AND t.school_name = {quote(dd_school)} "
