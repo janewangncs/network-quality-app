@@ -150,7 +150,7 @@ def telemetry_live_assets():
     )
 
     return (
-        spark.readStream.table("LIVE telemetry_live")
+        spark.readStream.table("workspace.moe_network_rt.telemetry_live")
         .join(F.broadcast(assets), "ap_id")
         .withColumn(
             "under_warranty",
