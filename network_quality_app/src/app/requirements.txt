@@ -1,0 +1,4 @@
+streamlit>=1.31
+databricks-sdk>=0.20.0
+plotly>=5.18
+pandas>=2.0
