@@ -236,6 +236,103 @@ try:
         st.dataframe(display, use_container_width=True, hide_index=True)
         st.caption("Worst classrooms by average packet loss over the selected live window.")
 
+        # --------------------------------------------------------------------
+        # Per-classroom drill-down (live)
+        # --------------------------------------------------------------------
+        st.divider()
+        st.subheader("Drill down: a specific classroom or space")
+
+        school_list = run_query(
+            f"SELECT DISTINCT t.school_name FROM {TELEMETRY} t WHERE {WHERE} ORDER BY 1"
+        )["school_name"].tolist()
+        if not school_list:
+            st.caption("No events in the current window — widen the live window or filters.")
+        else:
+            dd_school = st.selectbox("School", ["(pick a school)"] + school_list)
+            if dd_school != "(pick a school)":
+                loc_df = run_query(
+                    f"SELECT DISTINCT t.location_label, t.area_type "
+                    f"FROM {TELEMETRY} t WHERE {WHERE} AND t.school_name = {quote(dd_school)} "
+                    f"ORDER BY 1"
+                )
+                loc_labels = dict(zip(loc_df["location_label"], loc_df["area_type"]))
+                dd_loc = st.selectbox(
+                    "Classroom / space",
+                    list(loc_labels),
+                    format_func=lambda v: f"{v} ({loc_labels[v]})",
+                )
+                DD_WHERE = (
+                    f"{WHERE} AND t.school_name = {quote(dd_school)} "
+                    f"AND t.location_label = {quote(dd_loc)}"
+                )
+
+                d_kpis = run_query(
+                    f"SELECT AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                    f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                    f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
+                    f"AVG(t.connected_clients) AS avg_clients, "
+                    f"SUM(t.disconnect_count) AS disconnects, "
+                    f"COUNT(DISTINCT t.ap_id) AS aps "
+                    f"FROM {TELEMETRY} t WHERE {DD_WHERE}"
+                ).iloc[0]
+
+                r1, r2 = st.columns(3), st.columns(3)
+                r1[0].metric("Avg latency (ms)", f"{d_kpis['avg_latency_ms']:.1f}")
+                r1[1].metric("Avg packet loss", f"{d_kpis['avg_packet_loss_pct']:.2f}%")
+                r1[2].metric("Poor / fair samples", f"{d_kpis['pct_poor_fair']:.1f}%")
+                r2[0].metric("Avg connected clients", f"{d_kpis['avg_clients']:.1f}")
+                r2[1].metric("Disconnects (window)", int(d_kpis["disconnects"]))
+                r2[2].metric("APs seen", int(d_kpis["aps"]))
+
+                d_trend = run_query(
+                    f"SELECT date_trunc('minute', t.event_ts) AS minute, "
+                    f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                    f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                    f"AVG(t.jitter_ms) AS avg_jitter_ms, "
+                    f"AVG(t.connected_clients) AS avg_clients "
+                    f"FROM {TELEMETRY} t WHERE {DD_WHERE} GROUP BY 1 ORDER BY 1"
+                )
+                tr_left, tr_right = st.columns(2)
+                with tr_left:
+                    fig = px.line(
+                        d_trend, x="minute", y="avg_latency_ms", markers=True,
+                        title="Avg latency per minute (ms)",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+                with tr_right:
+                    fig = px.line(
+                        d_trend, x="minute", y="avg_packet_loss_pct", markers=True,
+                        title="Avg packet loss per minute (%)",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+                fig = px.line(
+                    d_trend, x="minute", y="avg_clients", markers=True,
+                    title="Avg connected clients per minute",
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+                ap_left, ap_right = st.columns(2)
+                with ap_left:
+                    st.markdown("**APs serving this space**")
+                    d_aps = run_query(
+                        f"SELECT a.ap_id, a.ap_model, a.is_degraded, "
+                        f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                        f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                        f"SUM(t.disconnect_count) AS disconnects, COUNT(1) AS samples "
+                        f"FROM {TELEMETRY} t JOIN {APS} a ON a.ap_id = t.ap_id "
+                        f"WHERE {DD_WHERE} GROUP BY 1, 2, 3 ORDER BY avg_latency_ms DESC"
+                    )
+                    st.dataframe(d_aps, use_container_width=True, hide_index=True)
+                with ap_right:
+                    st.markdown("**Latest events in this space**")
+                    d_feed = run_query(
+                        f"SELECT t.telemetry_timestamp, t.ap_id, t.avg_latency_ms, "
+                        f"t.jitter_ms, t.packet_loss_pct, t.network_quality, t.connected_clients "
+                        f"FROM {TELEMETRY} t WHERE {DD_WHERE} "
+                        f"ORDER BY t.event_ts DESC LIMIT 10"
+                    )
+                    st.dataframe(d_feed, use_container_width=True, hide_index=True)
+
     # ------------------------------------------------------------------------
     # AP Health tab (same as v1; joins the AP inventory for ap_model)
     # ------------------------------------------------------------------------
