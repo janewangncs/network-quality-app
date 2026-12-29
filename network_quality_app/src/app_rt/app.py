@@ -1,8 +1,13 @@
-"""MOE Network Quality Explorer v2 — real-time.
+"""MOE Network Quality — from network signals to action (live).
 
-Same interface as v1 (sidebar filters and Overview / Classrooms / AP Health
-tabs) over the live `telemetry_live` streaming table, auto-refreshing every
-15 seconds over a rolling time window.
+Operational story app following the MOE data-story flow:
+Are services at risk? → Where is the issue? → Which services may be
+affected? → What changed at the same time? → Where do we act first? →
+Did the action help?
+
+Served by Databricks Apps over the live `telemetry_live` streaming table,
+auto-refreshing every 15 seconds over a rolling window, with ServiceNow
+incidents, aggregate platform usage and asset context.
 """
 
 import os
@@ -22,10 +27,30 @@ st_autorefresh(interval=REFRESH_SECONDS * 1000, key="live-refresh")
 WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "")
 CATALOG = os.environ.get("DATABRICKS_CATALOG", "workspace")
 SCHEMA = os.environ.get("DATABRICKS_SCHEMA", "moe_network_rt")
+
 TELEMETRY = f"{CATALOG}.{SCHEMA}.telemetry_live"
+SCHOOLS = f"{CATALOG}.moe_network_raw.raw_schools"
 APS = f"{CATALOG}.moe_network_raw.raw_network_access_points"
+INCIDENTS = f"{CATALOG}.moe_network_raw.raw_service_incidents"
+TEAMS = f"{CATALOG}.m365_raw.raw_m365_teams_activity"
+GW_CLASSROOM = f"{CATALOG}.google_workspace_raw.raw_gw_classroom_usage"
+ASSETS = f"{CATALOG}.nexonius_raw.raw_assets"
+
+# Live telemetry carries school / zone / space context on every event;
+# raw_schools is joined only for the IT admin (suggested owner).
+JOIN = f"FROM {TELEMETRY} t JOIN {SCHOOLS} s ON s.school_code = t.school_code"
 
 POOR_FAIR = "SUM(CASE WHEN t.network_quality IN ('poor', 'fair') THEN 1 ELSE 0 END)"
+REACHABLE = "CASE WHEN t.disconnect_count = 0 AND t.dns_failure_count = 0 THEN 1 ELSE 0 END"
+INC_JOIN = f"FROM {INCIDENTS} i JOIN {SCHOOLS} s ON s.school_code = i.school_code"
+PRIORITY_PTS = "SUM(CASE i.priority WHEN 'P1' THEN 3 WHEN 'P2' THEN 2 ELSE 1 END)"
+INC_WINDOW = "i.opened_at >= CURRENT_TIMESTAMP() - INTERVAL 7 DAY"
+
+# Story thresholds for the live rolling window — short slices rate sites
+# more harshly than batch school-hours averages, so they sit higher than v1.
+REVIEW_PCT = 75.0
+WATCH_PCT = 60.0
+SPACE_PCT = 75.0
 
 
 @st.cache_resource
@@ -82,8 +107,39 @@ def build_where(schools, zones, areas, window_min) -> str:
     return " AND ".join(conds)
 
 
+def site_status(pct, degraded, incidents):
+    """Operational status of a site (Steps 1-2 of the story)."""
+    if pct >= REVIEW_PCT or degraded >= 3 or (incidents > 0 and pct >= WATCH_PCT):
+        return "🔴 Review now"
+    if pct >= WATCH_PCT or degraded >= 2 or incidents > 0:
+        return "🟠 Watch"
+    return "🟢 OK"
+
+
+def evidence_confidence(samples, incidents, pct, degraded):
+    """Evidence and confidence rule — unknown stays unknown."""
+    if not samples:
+        return "Needs verification"
+    if incidents > 0 and (pct >= WATCH_PCT or degraded > 0):
+        return "High"
+    if incidents > 0 or pct >= WATCH_PCT or degraded > 0:
+        return "Medium"
+    return "Low"
+
+
+def suggested_action(samples, incidents, pct, degraded):
+    """Suggested next action for the priority queue."""
+    if not samples:
+        return "Check monitoring coverage; contact the site if needed."
+    if incidents > 0 and (pct >= WATCH_PCT or degraded > 0):
+        return "Investigate link and Wi-Fi at the affected space; confirm impact with the site."
+    if pct >= WATCH_PCT or degraded > 0:
+        return "Monitor and review historical patterns."
+    return "No action — continue routine monitoring."
+
+
 # -----------------------------------------------------------------------------
-# Sidebar filters (same as v1, with a rolling live window instead of dates)
+# Sidebar filters (rolling live window instead of dates)
 # -----------------------------------------------------------------------------
 with st.sidebar:
     st.header("Filters")
@@ -120,605 +176,589 @@ with st.sidebar:
 WHERE = build_where(schools, zones, areas, window_min)
 
 # -----------------------------------------------------------------------------
-# Header + live banner + KPIs
+# Header + data-freshness banner
 # -----------------------------------------------------------------------------
-st.title("📡 MOE Network Quality — Live")
+st.title("📡 MOE Network Quality — Live: From Signals to Action")
 st.caption(
-    "Same view as the v1 explorer, updated in real time from the streaming "
-    "pipeline (synthetic MOE network telemetry)."
+    "Operational story on live telemetry: What is happening? → Where? → "
+    "Which services may be affected? → What should we investigate? → "
+    "Where do we act first? (synthetic MOE network telemetry)"
 )
 
 try:
-    liveness = run_query(
-        f"SELECT MAX(t.event_ts) AS last_event, COUNT(1) AS events "
-        f"FROM {TELEMETRY} t WHERE {WHERE}"
-    ).iloc[0]
-    st.success(
-        f"🟢 Live — last event **{liveness['last_event']}** · "
-        f"{int(liveness['events'])} events in the last {window_min} min"
+    fresh_live = run_query(
+        f"SELECT MAX(t.event_ts) AS last_event FROM {TELEMETRY} t"
+    ).iloc[0]["last_event"]
+    fresh_inc = run_query(
+        f"SELECT MAX(i.opened_at) AS last_open FROM {INCIDENTS} i"
+    ).iloc[0]["last_open"]
+    fresh_use = run_query(
+        f"SELECT MAX(u.date) AS dmax FROM {GW_CLASSROOM} u"
+    ).iloc[0]["dmax"]
+    st.info(
+        f"🕰️ Data freshness — live telemetry (current): **{str(fresh_live)[:19]}** · "
+        f"incidents: **{str(fresh_inc)[:16]}** · "
+        f"platform usage (delayed daily aggregate): **{fresh_use}**"
     )
 
-    kpis = run_query(
-        f"SELECT AVG(t.avg_latency_ms) AS avg_latency_ms, "
+    # ------------------------------------------------------------------
+    # Story dataset: one row per school with live telemetry, incident and
+    # scope factors (feeds Steps 1, 2 and 5).
+    # ------------------------------------------------------------------
+    school_df = run_query(
+        f"SELECT t.school_name, t.cluster_zone, s.it_admin, "
+        f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
         f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
         f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
-        f"COUNT(DISTINCT CASE WHEN t.is_degraded THEN t.ap_id END) AS degraded_aps "
-        f"FROM {TELEMETRY} t WHERE {WHERE}"
-    ).iloc[0]
+        f"COUNT(DISTINCT CASE WHEN t.is_degraded THEN t.ap_id END) AS degraded_aps, "
+        f"AVG(t.connected_clients) AS avg_clients, "
+        f"COUNT(1) AS samples, MAX(t.event_ts) AS last_update "
+        f"{JOIN} WHERE {WHERE} "
+        f"GROUP BY t.school_name, t.cluster_zone, s.it_admin"
+    )
+    inc_df = run_query(
+        f"SELECT i.incident_id, i.opened_at, i.resolved_at, i.resolution_minutes, "
+        f"i.category, i.priority, i.location_label, s.school_name, s.cluster_zone, s.it_admin "
+        f"{INC_JOIN} WHERE {INC_WINDOW} ORDER BY i.opened_at DESC"
+    )
+    inc_by_school = run_query(
+        f"SELECT s.school_name, COUNT(1) AS incidents, {PRIORITY_PTS} AS impact_pts "
+        f"{INC_JOIN} WHERE {INC_WINDOW} GROUP BY s.school_name"
+    )
+    scope_df = run_query(
+        f"SELECT school_name, COUNT(1) AS affected_spaces FROM ( "
+        f"SELECT t.school_name AS school_name, 100.0 * {POOR_FAIR} / COUNT(1) AS pct "
+        f"FROM {TELEMETRY} t WHERE {WHERE} "
+        f"GROUP BY t.school_name, t.site_id, t.location_label "
+        f") WHERE pct >= {SPACE_PCT} GROUP BY school_name"
+    )
+    if not school_df.empty:
+        school_df = school_df.merge(inc_by_school, on="school_name", how="left")
+        school_df = school_df.merge(scope_df, on="school_name", how="left")
+        for col in ["incidents", "impact_pts", "affected_spaces"]:
+            school_df[col] = school_df[col].fillna(0)
+        school_df["status"] = school_df.apply(
+            lambda r: site_status(
+                float(r["pct_poor_fair"]), int(r["degraded_aps"]), int(r["incidents"])
+            ),
+            axis=1,
+        )
+        school_df["score"] = (
+            3.0 * school_df["impact_pts"]
+            + 0.5 * school_df["pct_poor_fair"]
+            + 5.0 * school_df["degraded_aps"]
+            + 0.3 * school_df["avg_clients"].clip(upper=30)
+        )
+        school_df = school_df.sort_values("score", ascending=False).reset_index(drop=True)
+        school_df["rank"] = school_df.index + 1
+        if not inc_df.empty:
+            inc_df["label"] = inc_df.apply(
+                lambda r: (
+                    f"{r['incident_id']} · {r['school_name']} · "
+                    f"{str(r['opened_at'])[:16]} · {r['category']} ({r['priority']})"
+                ),
+                axis=1,
+            )
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Avg latency (ms)", f"{kpis['avg_latency_ms']:.1f}")
-    c2.metric("Avg packet loss", f"{kpis['avg_packet_loss_pct']:.2f}%")
-    c3.metric("Poor / fair samples", f"{kpis['pct_poor_fair']:.1f}%")
-    c4.metric("Degraded APs", int(kpis["degraded_aps"]))
-
-    tab_overview, tab_zones, tab_classrooms, tab_avail, tab_inc, tab_aps, tab_ict = st.tabs(
-        ["Overview", "Zones", "Classrooms", "Availability & Capacity", "Incidents", "AP Health",
-         "ICT & Cloud Services"]
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+        [
+            "1 · Overview",
+            "2 · Location",
+            "3 · Service impact",
+            "4 · Investigation",
+            "5 · Priority",
+            "6 · Outcome",
+        ]
     )
 
-    # ------------------------------------------------------------------------
-    # Overview tab (same layout as v1)
-    # ------------------------------------------------------------------------
-    with tab_overview:
-        left, right = st.columns([3, 2])
+    if school_df.empty:
+        st.warning("No live events in the current window — widen the window or relax the filters.")
+    else:
 
-        with left:
-            school_df = run_query(
-                f"SELECT t.school_name, t.cluster_zone, AVG(t.avg_latency_ms) AS avg_latency_ms "
-                f"FROM {TELEMETRY} t WHERE {WHERE} "
-                f"GROUP BY t.school_name, t.cluster_zone ORDER BY avg_latency_ms DESC"
+        # ----------------------------------------------------------------
+        # Step 1 · Overview — Are services at risk?
+        # ----------------------------------------------------------------
+        with tab1:
+            st.subheader("Step 1 · Overview — Are services at risk?")
+            review = school_df[school_df["status"] == "🔴 Review now"]
+            watch = school_df[school_df["status"] == "🟠 Watch"]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Sites needing review now", len(review))
+            k2.metric("Sites on watch", len(watch))
+            k3.metric("Network incidents (7 days)", int(school_df["incidents"].sum()))
+            k4.metric(
+                "Sites with degraded telemetry",
+                int((school_df["pct_poor_fair"] >= REVIEW_PCT).sum()),
             )
-            fig = px.bar(
-                school_df,
-                x="school_name",
-                y="avg_latency_ms",
-                color="cluster_zone",
-                title="Avg latency by school (ms)",
+            st.caption(
+                "Decide which sites need review now — status combines degraded "
+                "live telemetry, degraded APs and reported incidents."
             )
-            fig.update_xaxes(tickangle=-30)
-            st.plotly_chart(fig, use_container_width=True)
 
-        with right:
-            quality_df = run_query(
-                f"SELECT t.network_quality, COUNT(1) AS samples "
-                f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY t.network_quality"
+            left, right = st.columns([3, 2])
+            with left:
+                fig = px.bar(
+                    school_df.sort_values("pct_poor_fair", ascending=False),
+                    x="school_name",
+                    y="pct_poor_fair",
+                    color="status",
+                    title="Poor / fair live samples by site (%)",
+                )
+                fig.update_xaxes(tickangle=-30)
+                st.plotly_chart(fig, use_container_width=True)
+            with right:
+                quality_df = run_query(
+                    f"SELECT t.network_quality, COUNT(1) AS samples "
+                    f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY t.network_quality"
+                )
+                fig = px.pie(
+                    quality_df,
+                    names="network_quality",
+                    values="samples",
+                    title="Network quality mix (live)",
+                    hole=0.4,
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+            st.markdown("**Affected sites — which sites need review now?**")
+            affected = school_df[school_df["status"] != "🟢 OK"][
+                [
+                    "rank", "school_name", "cluster_zone", "status", "pct_poor_fair",
+                    "avg_latency_ms", "degraded_aps", "incidents", "affected_spaces",
+                    "last_update",
+                ]
+            ].copy()
+            for col in ["pct_poor_fair", "avg_latency_ms"]:
+                affected[col] = affected[col].map(lambda v: f"{v:.1f}")
+            st.dataframe(affected, use_container_width=True, hide_index=True)
+
+        # ----------------------------------------------------------------
+        # Step 2 · Location — Where is the issue?
+        # ----------------------------------------------------------------
+        with tab2:
+            st.subheader("Step 2 · Location — Where is the issue?")
+            st.caption(
+                "Assign investigation to the appropriate network team — select a site "
+                "to see its status, trend, spaces and data freshness."
             )
-            fig = px.pie(
-                quality_df,
-                names="network_quality",
-                values="samples",
-                title="Network quality mix",
-                hole=0.4,
-            )
-            st.plotly_chart(fig, use_container_width=True)
 
-        minute_df = run_query(
-            f"SELECT date_trunc('minute', t.event_ts) AS minute, "
-            f"AVG(t.avg_latency_ms) AS avg_latency_ms "
-            f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY 1 ORDER BY 1"
-        )
-        fig = px.line(
-            minute_df,
-            x="minute",
-            y="avg_latency_ms",
-            markers=True,
-            title="Avg latency per minute (ms)",
-        )
-        st.plotly_chart(fig, use_container_width=True)
+            loc_display = school_df[
+                [
+                    "school_name", "cluster_zone", "status", "pct_poor_fair",
+                    "avg_latency_ms", "degraded_aps", "incidents", "last_update",
+                ]
+            ].copy()
+            for col in ["pct_poor_fair", "avg_latency_ms"]:
+                loc_display[col] = loc_display[col].map(lambda v: f"{v:.1f}")
+            st.dataframe(loc_display, use_container_width=True, hide_index=True)
 
-        col_a, col_b = st.columns(2)
-        with col_a:
-            area_df = run_query(
-                f"SELECT t.area_type, AVG(t.avg_latency_ms) AS avg_latency_ms "
-                f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY t.area_type ORDER BY avg_latency_ms DESC"
-            )
-            fig = px.bar(area_df, x="area_type", y="avg_latency_ms", title="Avg latency by area type (ms)")
-            fig.update_xaxes(tickangle=-20)
-            st.plotly_chart(fig, use_container_width=True)
-        with col_b:
-            loss_df = run_query(
-                f"SELECT t.area_type, AVG(t.packet_loss_pct) AS avg_packet_loss_pct "
-                f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY t.area_type ORDER BY avg_packet_loss_pct DESC"
-            )
-            fig = px.bar(loss_df, x="area_type", y="avg_packet_loss_pct", title="Avg packet loss by area type (%)")
-            fig.update_xaxes(tickangle=-20)
-            st.plotly_chart(fig, use_container_width=True)
-
-    # ------------------------------------------------------------------------
-    # Zones tab (zone-level view of network quality)
-    with tab_zones:
-        zone_left, zone_right = st.columns([3, 2])
-
-        with zone_left:
-            zone_df = run_query(
-                f"SELECT t.cluster_zone, COUNT(DISTINCT t.school_name) AS schools, "
-                f"COUNT(DISTINCT t.location_label) AS spaces, "
-                f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
-                f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-                f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
-                f"COUNT(DISTINCT CASE WHEN t.is_degraded THEN t.ap_id END) AS degraded_aps "
-                f"FROM {TELEMETRY} t WHERE {WHERE} "
-                f"GROUP BY t.cluster_zone ORDER BY avg_latency_ms DESC"
-            )
-            fig = px.bar(
-                zone_df,
-                x="cluster_zone",
-                y="avg_latency_ms",
-                color="pct_poor_fair",
-                title="Avg latency by zone (ms)",
-            )
-            fig.update_xaxes(tickangle=-20)
-            st.plotly_chart(fig, use_container_width=True)
-            zdisplay = zone_df.copy()
-            for col in ["avg_latency_ms", "avg_packet_loss_pct", "pct_poor_fair"]:
-                zdisplay[col] = zdisplay[col].map(lambda v: f"{v:.2f}")
-            st.dataframe(zdisplay, use_container_width=True, hide_index=True)
-
-        with zone_right:
-            zoneq_df = run_query(
-                f"SELECT t.cluster_zone, t.network_quality, COUNT(1) AS samples "
-                f"FROM {TELEMETRY} t WHERE {WHERE} "
-                f"GROUP BY t.cluster_zone, t.network_quality"
-            )
-            fig = px.bar(
-                zoneq_df,
-                x="cluster_zone",
-                y="samples",
-                color="network_quality",
-                title="Quality mix by zone",
-            )
-            fig.update_xaxes(tickangle=-20)
-            st.plotly_chart(fig, use_container_width=True)
-
-        ztrend_df = run_query(
-            f"SELECT date_trunc('minute', t.event_ts) AS minute, t.cluster_zone, "
-            f"AVG(t.avg_latency_ms) AS avg_latency_ms "
-            f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY 1, 2 ORDER BY 1"
-        )
-        fig = px.line(
-            ztrend_df,
-            x="minute",
-            y="avg_latency_ms",
-            color="cluster_zone",
-            markers=True,
-            title="Avg latency per minute by zone (ms)",
-        )
-        st.plotly_chart(fig, use_container_width=True)
-
-        # ------------------------------------------------------------------
-        # Per-zone drill-down: schools in the selected zone
-        # ------------------------------------------------------------------
-        st.divider()
-        st.subheader("Drill down: a specific zone")
-
-        zone_list = run_query(
-            f"SELECT DISTINCT t.cluster_zone FROM {TELEMETRY} t WHERE {WHERE} ORDER BY 1"
-        )["cluster_zone"].tolist()
-        if not zone_list:
-            st.caption("No events in the current window — widen the live window or filters.")
-        else:
-            dd_zone = st.selectbox("Zone", zone_list)
-            zone_schools = run_query(
-                f"SELECT t.school_name, t.region, "
-                f"COUNT(DISTINCT t.location_label) AS spaces, "
-                f"COUNT(DISTINCT t.ap_id) AS aps, "
-                f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
-                f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-                f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
-                f"COUNT(DISTINCT CASE WHEN t.is_degraded THEN t.ap_id END) AS degraded_aps "
-                f"FROM {TELEMETRY} t WHERE {WHERE} AND t.cluster_zone = {quote(dd_zone)} "
-                f"GROUP BY t.school_name, t.region ORDER BY avg_latency_ms DESC"
-            )
-            zs_display = zone_schools.copy()
-            for col in ["avg_latency_ms", "avg_packet_loss_pct", "pct_poor_fair"]:
-                zs_display[col] = zs_display[col].map(lambda v: f"{v:.2f}")
-            st.dataframe(zs_display, use_container_width=True, hide_index=True)
-            st.caption(f"Schools in zone {dd_zone} over the selected live window.")
-
-    # ------------------------------------------------------------------------
-    # Classrooms tab (same as v1)
-    # ------------------------------------------------------------------------
-    with tab_classrooms:
-        top_n = st.slider("Show top N worst classrooms by packet loss", 5, 50, 10)
-        classroom_df = run_query(
-            f"SELECT t.school_name, t.location_label, t.area_type, "
-            f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
-            f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-            f"AVG(t.avg_signal_strength_dbm) AS avg_signal_dbm, "
-            f"SUM(t.disconnect_count) AS disconnects, "
-            f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair "
-            f"FROM {TELEMETRY} t WHERE {WHERE} "
-            f"GROUP BY t.school_name, t.site_id, t.location_label, t.area_type "
-            f"ORDER BY avg_packet_loss_pct DESC LIMIT {top_n}"
-        )
-        display = classroom_df.copy()
-        for col in ["avg_latency_ms", "avg_packet_loss_pct", "avg_signal_dbm", "pct_poor_fair"]:
-            display[col] = display[col].map(lambda v: f"{v:.2f}")
-        st.dataframe(display, use_container_width=True, hide_index=True)
-        st.caption("Worst classrooms by average packet loss over the selected live window.")
-
-        # --------------------------------------------------------------------
-        # Per-classroom drill-down (live)
-        # --------------------------------------------------------------------
-        st.divider()
-        st.subheader("Drill down: a specific classroom or space")
-
-        school_list = run_query(
-            f"SELECT DISTINCT t.school_name FROM {TELEMETRY} t WHERE {WHERE} ORDER BY 1"
-        )["school_name"].tolist()
-        if not school_list:
-            st.caption("No events in the current window — widen the live window or filters.")
-        else:
+            st.divider()
+            school_options = ["(pick a site)"] + school_df["school_name"].tolist()
             qp = st.query_params
-            school_options = ["(pick a school)"] + school_list
-            school_default = qp.get("school")
-            school_index = (
-                school_options.index(school_default)
-                if school_default in school_options
-                else 0
+            site_default = qp.get("site")
+            site_index = (
+                school_options.index(site_default) if site_default in school_options else 0
             )
-            dd_school = st.selectbox("School", school_options, index=school_index)
-            if dd_school != "(pick a school)":
-                st.query_params.update(school=dd_school, window=str(window_min))
-                loc_df = run_query(
-                    f"SELECT DISTINCT t.location_label, t.area_type "
-                    f"FROM {TELEMETRY} t WHERE {WHERE} AND t.school_name = {quote(dd_school)} "
-                    f"ORDER BY 1"
+            dd_school = st.selectbox("Site", school_options, index=site_index)
+            if dd_school != "(pick a site)":
+                qp.update(site=dd_school, window=str(window_min))
+                row = school_df[school_df["school_name"] == dd_school].iloc[0]
+                st.write(
+                    f"**{dd_school}** — zone {row['cluster_zone']} · "
+                    f"IT admin / suggested owner: **{row['it_admin']}** · "
+                    f"last telemetry update {str(row['last_update'])[:19]}"
                 )
-                loc_labels = dict(zip(loc_df["location_label"], loc_df["area_type"]))
-                loc_options = list(loc_labels)
-                loc_default = st.query_params.get("space")
-                loc_index = (
-                    loc_options.index(loc_default) if loc_default in loc_options else 0
+                DD_WHERE = f"{WHERE} AND t.school_name = {quote(dd_school)}"
+
+                c1, c2, c3, c4, c5 = st.columns(5)
+                c1.metric("Avg latency (ms)", f"{row['avg_latency_ms']:.1f}")
+                c2.metric("Poor / fair", f"{row['pct_poor_fair']:.1f}%")
+                c3.metric("Degraded APs", int(row["degraded_aps"]))
+                c4.metric("Incidents (7 days)", int(row["incidents"]))
+                c5.metric(
+                    f"Spaces ≥{SPACE_PCT:.0f}% poor/fair", int(row["affected_spaces"])
                 )
-                dd_loc = st.selectbox(
-                    "Classroom / space",
-                    loc_options,
-                    index=loc_index,
-                    format_func=lambda v: f"{v} ({loc_labels[v]})",
+
+                trend = run_query(
+                    f"SELECT date_trunc('minute', t.event_ts) AS minute, "
+                    f"AVG(t.avg_latency_ms) AS avg_latency_ms "
+                    f"FROM {TELEMETRY} t WHERE {DD_WHERE} GROUP BY 1 ORDER BY 1"
                 )
-                st.query_params.update(space=dd_loc, window=str(window_min))
+                if not trend.empty:
+                    fig = px.line(
+                        trend,
+                        x="minute",
+                        y="avg_latency_ms",
+                        markers=True,
+                        title=f"Latency at {dd_school} per minute (ms)",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+
+                spaces = run_query(
+                    f"SELECT t.location_label, t.area_type, "
+                    f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                    f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                    f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair "
+                    f"FROM {TELEMETRY} t WHERE {DD_WHERE} "
+                    f"GROUP BY t.site_id, t.location_label, t.area_type "
+                    f"ORDER BY avg_packet_loss_pct DESC LIMIT 10"
+                )
+                st.markdown("**Worst spaces at this site (rolling window)**")
+                st.dataframe(spaces, use_container_width=True, hide_index=True)
 
                 try:
                     base_url = st.context.url.split("?")[0]
                 except Exception:
                     base_url = ""
                 if base_url:
-                    share_url = base_url + "?" + urlencode(
-                        {"school": dd_school, "space": dd_loc, "window": window_min}
+                    st.code(
+                        base_url + "?" + urlencode({"site": dd_school, "window": window_min}),
+                        language=None,
                     )
-                    st.code(share_url, language=None)
-                st.caption(
-                    "🔗 Shareable — this link opens straight to the selected school, "
-                    "classroom and live window."
+                    st.caption("🔗 Shareable — this link opens straight to this site and window.")
+
+        # ----------------------------------------------------------------
+        # Step 3 · Service impact — What may be affected?
+        # ----------------------------------------------------------------
+        with tab3:
+            st.subheader("Step 3 · Service impact — What may be affected?")
+            st.caption(
+                "Aggregate platform usage shows potential exposure — it does not "
+                "prove users experienced a network problem. Usage is a delayed daily "
+                "aggregate; live telemetry is current."
+            )
+
+            if inc_df.empty:
+                st.caption("No reported incidents in the last 7 days.")
+            else:
+                st.markdown("**Reported issues (last 7 days)**")
+                st.dataframe(
+                    inc_df[
+                        [
+                            "incident_id", "school_name", "location_label", "category",
+                            "priority", "opened_at", "resolved_at", "resolution_minutes",
+                        ]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
                 )
-                DD_WHERE = (
-                    f"{WHERE} AND t.school_name = {quote(dd_school)} "
-                    f"AND t.location_label = {quote(dd_loc)}"
+
+            u_conds = []
+            if schools:
+                u_conds.append(f"s.school_name IN {in_list(schools)}")
+            if zones:
+                u_conds.append(f"s.cluster_zone IN {in_list(zones)}")
+            U_WHERE = (" WHERE " + " AND ".join(u_conds)) if u_conds else ""
+
+            usage = run_query(
+                f"SELECT s.school_name, "
+                f"AVG(u.active_classes) AS avg_daily_classes, "
+                f"AVG(u.active_students) AS avg_daily_students "
+                f"FROM {GW_CLASSROOM} u JOIN {SCHOOLS} s ON s.school_code = u.school_code"
+                f"{U_WHERE} GROUP BY 1"
+            )
+            teams_kpi = run_query(
+                f"SELECT AVG(u.active_users) AS avg_users "
+                f"FROM {TEAMS} u JOIN {SCHOOLS} s ON s.school_code = u.school_code"
+                f"{U_WHERE}"
+            ).iloc[0]
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Teams active users / day", f"{teams_kpi['avg_users']:.0f}")
+            k2.metric(
+                "Classroom active classes / day",
+                f"{usage['avg_daily_classes'].mean():.0f}" if not usage.empty else "n/a",
+            )
+            k3.metric(
+                "Classroom active students / day",
+                f"{usage['avg_daily_students'].mean():.0f}" if not usage.empty else "n/a",
+            )
+
+            if not usage.empty and not inc_df.empty:
+                exposure = usage.merge(
+                    inc_df.groupby("school_name")
+                    .agg(incidents=("incident_id", "count"))
+                    .reset_index(),
+                    on="school_name",
+                    how="left",
+                ).fillna({"incidents": 0})
+                fig = px.scatter(
+                    exposure,
+                    x="avg_daily_students",
+                    y="incidents",
+                    hover_name="school_name",
+                    size="avg_daily_classes",
+                    title="Reported issues vs Classroom usage per site "
+                          "(usage = exposure, not confirmed impact)",
+                )
+                st.plotly_chart(fig, use_container_width=True)
+            st.caption(
+                f"Platform usage last refreshed {fresh_use} — slower than live telemetry "
+                f"({str(fresh_live)[:19]}). Confirm impact with the service desk and site."
+            )
+
+        # ----------------------------------------------------------------
+        # Step 4 · Investigation — What changed at the same time?
+        # ----------------------------------------------------------------
+        with tab4:
+            st.subheader("Step 4 · Investigation — What changed at the same time?")
+            if inc_df.empty:
+                st.caption("No incidents in the last 7 days to investigate.")
+            else:
+                sel = st.selectbox("Issue (last 7 days)", inc_df["label"].tolist())
+                row = inc_df[inc_df["label"] == sel].iloc[0]
+                opened = pd.to_datetime(row["opened_at"])
+                resolved = pd.to_datetime(row["resolved_at"])
+                st.write(
+                    f"**{row['category']}** at **{row['school_name']}** — "
+                    f"{row['location_label']} · priority {row['priority']} · "
+                    f"resolved in {int(row['resolution_minutes'])} min · "
+                    f"suggested owner: **{row['it_admin']}**"
                 )
 
-                d_kpis = run_query(
-                    f"SELECT AVG(t.avg_latency_ms) AS avg_latency_ms, "
-                    f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-                    f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
-                    f"AVG(t.connected_clients) AS avg_clients, "
-                    f"SUM(t.disconnect_count) AS disconnects, "
-                    f"COUNT(DISTINCT t.ap_id) AS aps "
-                    f"FROM {TELEMETRY} t WHERE {DD_WHERE}"
-                ).iloc[0]
-
-                r1, r2 = st.columns(3), st.columns(3)
-                r1[0].metric("Avg latency (ms)", f"{d_kpis['avg_latency_ms']:.1f}")
-                r1[1].metric("Avg packet loss", f"{d_kpis['avg_packet_loss_pct']:.2f}%")
-                r1[2].metric("Poor / fair samples", f"{d_kpis['pct_poor_fair']:.1f}%")
-                r2[0].metric("Avg connected clients", f"{d_kpis['avg_clients']:.1f}")
-                r2[1].metric("Disconnects (window)", int(d_kpis["disconnects"]))
-                r2[2].metric("APs seen", int(d_kpis["aps"]))
-
-                d_trend = run_query(
+                lo = opened - pd.Timedelta(minutes=15)
+                hi = resolved + pd.Timedelta(minutes=15)
+                timeline = run_query(
                     f"SELECT date_trunc('minute', t.event_ts) AS minute, "
                     f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
                     f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-                    f"AVG(t.jitter_ms) AS avg_jitter_ms, "
-                    f"AVG(t.connected_clients) AS avg_clients "
-                    f"FROM {TELEMETRY} t WHERE {DD_WHERE} GROUP BY 1 ORDER BY 1"
+                    f"SUM(t.disconnect_count) AS disconnects "
+                    f"FROM {TELEMETRY} t WHERE t.school_name = {quote(row['school_name'])} "
+                    f"AND t.location_label = {quote(row['location_label'])} "
+                    f"AND t.event_ts BETWEEN {quote(str(lo))} AND {quote(str(hi))} "
+                    f"GROUP BY 1 ORDER BY 1"
                 )
-                tr_left, tr_right = st.columns(2)
-                with tr_left:
-                    fig = px.line(
-                        d_trend, x="minute", y="avg_latency_ms", markers=True,
-                        title="Avg latency per minute (ms)",
+                if timeline.empty:
+                    st.caption(
+                        "Live history does not cover this incident's time — the stream "
+                        "starts when the pipeline started."
+                    )
+                else:
+                    tr_l, tr_r = st.columns(2)
+                    with tr_l:
+                        fig = px.line(
+                            timeline, x="minute", y="avg_latency_ms", markers=True,
+                            title="Latency around the incident (ms)",
+                        )
+                        fig.add_vline(x=opened, line_dash="dash", annotation_text="opened")
+                        if pd.notna(resolved):
+                            fig.add_vline(x=resolved, line_dash="dot", annotation_text="resolved")
+                        st.plotly_chart(fig, use_container_width=True)
+                    with tr_r:
+                        fig = px.line(
+                            timeline, x="minute", y="avg_packet_loss_pct", markers=True,
+                            title="Packet loss around the incident (%)",
+                        )
+                        fig.add_vline(x=opened, line_dash="dash", annotation_text="opened")
+                        if pd.notna(resolved):
+                            fig.add_vline(x=resolved, line_dash="dot", annotation_text="resolved")
+                        st.plotly_chart(fig, use_container_width=True)
+                    fig = px.bar(
+                        timeline, x="minute", y="disconnects",
+                        title="Disconnects around the incident",
                     )
                     st.plotly_chart(fig, use_container_width=True)
-                with tr_right:
-                    fig = px.line(
-                        d_trend, x="minute", y="avg_packet_loss_pct", markers=True,
-                        title="Avg packet loss per minute (%)",
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-                fig = px.line(
-                    d_trend, x="minute", y="avg_clients", markers=True,
-                    title="Avg connected clients per minute",
-                )
-                st.plotly_chart(fig, use_container_width=True)
 
-                ap_left, ap_right = st.columns(2)
-                with ap_left:
-                    st.markdown("**APs serving this space**")
-                    d_aps = run_query(
-                        f"SELECT a.ap_id, a.ap_model, a.is_degraded, "
+                during = run_query(
+                    f"SELECT AVG(t.avg_latency_ms) AS lat, AVG(t.packet_loss_pct) AS loss "
+                    f"FROM {TELEMETRY} t WHERE t.school_name = {quote(row['school_name'])} "
+                    f"AND t.location_label = {quote(row['location_label'])} "
+                    f"AND t.event_ts BETWEEN {quote(str(opened))} AND {quote(str(resolved))}"
+                ).iloc[0]
+                baseline = run_query(
+                    f"SELECT AVG(t.avg_latency_ms) AS lat, AVG(t.packet_loss_pct) AS loss "
+                    f"FROM {TELEMETRY} t WHERE {WHERE} AND t.school_name = {quote(row['school_name'])} "
+                    f"AND t.location_label = {quote(row['location_label'])}"
+                ).iloc[0]
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric(
+                    "Latency during incident",
+                    f"{during['lat']:.1f} ms" if pd.notna(during["lat"]) else "n/a",
+                )
+                m2.metric(
+                    "Loss during incident",
+                    f"{during['loss']:.2f}%" if pd.notna(during["loss"]) else "n/a",
+                )
+                m3.metric(
+                    "Baseline latency (window)",
+                    f"{baseline['lat']:.1f} ms" if pd.notna(baseline["lat"]) else "n/a",
+                )
+                m4.metric(
+                    "Baseline loss (window)",
+                    f"{baseline['loss']:.2f}%" if pd.notna(baseline["loss"]) else "n/a",
+                )
+
+                st.markdown("**Assets serving this space (what to inspect)**")
+                ev_aps = run_query(
+                    f"SELECT a.ap_id, a.ap_model, a.is_degraded, "
+                    f"ast.lifecycle_stage, ast.warranty_end, "
+                    f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                    f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                    f"SUM(t.disconnect_count) AS disconnects, COUNT(1) AS samples "
+                    f"FROM {TELEMETRY} t JOIN {APS} a ON a.ap_id = t.ap_id "
+                    f"LEFT JOIN {ASSETS} ast ON ast.ap_id = a.ap_id "
+                    f"WHERE t.school_name = {quote(row['school_name'])} "
+                    f"AND t.location_label = {quote(row['location_label'])} "
+                    f"GROUP BY 1, 2, 3, 4, 5 ORDER BY avg_latency_ms DESC"
+                )
+                st.dataframe(ev_aps, use_container_width=True, hide_index=True)
+                st.caption(
+                    "Overlapping network and service signals do not by themselves "
+                    "prove the network caused the service issue — test likely "
+                    "causes and rule out alternatives."
+                )
+
+        # ----------------------------------------------------------------
+        # Step 5 · Priority — Where do we act first?
+        # ----------------------------------------------------------------
+        with tab5:
+            st.subheader("Step 5 · Priority — Where do we act first?")
+            st.caption(
+                "Ranked work queue over the live window and last 7 days of incidents. "
+                "An operations lead may override the ranking when context requires it. "
+                "Missing telemetry stays unknown — never read as healthy or as a "
+                "confirmed outage."
+            )
+            queue = school_df[school_df["status"] != "🟢 OK"].copy()
+            if queue.empty:
+                st.success("No sites need review in the current window.")
+            else:
+                q_display = queue[
+                    [
+                        "rank", "school_name", "cluster_zone", "status", "score",
+                        "incidents", "pct_poor_fair", "degraded_aps",
+                        "affected_spaces", "avg_clients", "last_update",
+                    ]
+                ].copy()
+                q_display["score"] = q_display["score"].map(lambda v: f"{v:.0f}")
+                q_display["pct_poor_fair"] = q_display["pct_poor_fair"].map(lambda v: f"{v:.1f}")
+                q_display["avg_clients"] = q_display["avg_clients"].map(lambda v: f"{v:.1f}")
+                q_display["last_update"] = q_display["last_update"].map(lambda v: str(v)[:19])
+                st.dataframe(q_display, use_container_width=True, hide_index=True)
+
+                st.markdown("**Issue cards**")
+                for _, r in queue.head(10).iterrows():
+                    samples = int(r["samples"])
+                    incidents = int(r["incidents"])
+                    pct = float(r["pct_poor_fair"])
+                    degraded = int(r["degraded_aps"])
+                    conf = evidence_confidence(samples, incidents, pct, degraded)
+                    act = suggested_action(samples, incidents, pct, degraded)
+                    tickets = "none"
+                    if incidents > 0:
+                        ids = inc_df[inc_df["school_name"] == r["school_name"]]["incident_id"].tolist()
+                        tickets = ", ".join(ids[:3]) + ("…" if len(ids) > 3 else "")
+                    with st.expander(
+                        f"#{int(r['rank'])} {r['school_name']} ({r['cluster_zone']}) — "
+                        f"{r['status']} · confidence {conf}"
+                    ):
+                        st.markdown(
+                            f"- Last data update: **{str(r['last_update'])[:19]}**  \n"
+                            f"- Affected site / zone: **{r['school_name']}** / {r['cluster_zone']}  \n"
+                            f"- Related tickets: {tickets}  \n"
+                            f"- Evidence: poor/fair {pct:.1f}% of live samples in window · "
+                            f"{degraded} degraded AP(s) · "
+                            f"{int(r['affected_spaces'])} space(s) ≥{SPACE_PCT:.0f}% poor/fair · "
+                            f"{incidents} incident(s) in last 7 days  \n"
+                            f"- Exposure: avg {r['avg_clients']:.0f} connected clients "
+                            f"in window  \n"
+                            f"- Owner (suggested): **{r['it_admin']}**  \n"
+                            f"- Next action: **{act}**"
+                        )
+
+        # ----------------------------------------------------------------
+        # Step 6 · Outcome — Did the action help?
+        # ----------------------------------------------------------------
+        with tab6:
+            st.subheader("Step 6 · Outcome — Did the action help?")
+            st.caption(
+                "Compare agreed measures before and after remediation — then close, "
+                "continue monitoring or escalate."
+            )
+            if inc_df.empty:
+                st.caption("No resolved incidents in the last 7 days.")
+            else:
+                sel = st.selectbox("Resolved incident (last 7 days)", inc_df["label"].tolist(), key="outcome")
+                row = inc_df[inc_df["label"] == sel].iloc[0]
+                opened = pd.to_datetime(row["opened_at"])
+                resolved = pd.to_datetime(row["resolved_at"])
+                st.write(
+                    f"**{row['category']}** at **{row['school_name']}** — "
+                    f"{row['location_label']} · {int(row['resolution_minutes'])} min to resolve"
+                )
+
+                before_lo = str(opened - pd.Timedelta(minutes=30))
+                after_hi = str(resolved + pd.Timedelta(minutes=30))
+                phases = []
+                for phase, cond in [
+                    ("Before", f"t.event_ts >= {quote(before_lo)} AND t.event_ts < {quote(str(opened))}"),
+                    ("During", f"t.event_ts BETWEEN {quote(str(opened))} AND {quote(str(resolved))}"),
+                    ("After", f"t.event_ts > {quote(str(resolved))} AND t.event_ts <= {quote(after_hi)}"),
+                ]:
+                    ph = run_query(
+                        f"SELECT COUNT(1) AS samples, "
                         f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
                         f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-                        f"SUM(t.disconnect_count) AS disconnects, COUNT(1) AS samples "
-                        f"FROM {TELEMETRY} t JOIN {APS} a ON a.ap_id = t.ap_id "
-                        f"WHERE {DD_WHERE} GROUP BY 1, 2, 3 ORDER BY avg_latency_ms DESC"
+                        f"100.0 * SUM({REACHABLE}) / COUNT(1) AS availability_pct "
+                        f"FROM {TELEMETRY} t WHERE t.school_name = {quote(row['school_name'])} "
+                        f"AND t.location_label = {quote(row['location_label'])} AND {cond}"
+                    ).iloc[0]
+                    ph["phase"] = phase
+                    phases.append(ph)
+                out = pd.DataFrame(phases)[
+                    ["phase", "samples", "avg_latency_ms", "avg_packet_loss_pct", "availability_pct"]
+                ]
+                out_display = out.copy()
+                for col in ["avg_latency_ms", "avg_packet_loss_pct", "availability_pct"]:
+                    out_display[col] = out_display[col].map(
+                        lambda v: f"{v:.1f}" if pd.notna(v) else "n/a"
                     )
-                    st.dataframe(d_aps, use_container_width=True, hide_index=True)
-                with ap_right:
-                    st.markdown("**Latest events in this space**")
-                    d_feed = run_query(
-                        f"SELECT t.telemetry_timestamp, t.ap_id, t.avg_latency_ms, "
-                        f"t.jitter_ms, t.packet_loss_pct, t.network_quality, t.connected_clients "
-                        f"FROM {TELEMETRY} t WHERE {DD_WHERE} "
-                        f"ORDER BY t.event_ts DESC LIMIT 10"
-                    )
-                    st.dataframe(d_feed, use_container_width=True, hide_index=True)
-
-    # ------------------------------------------------------------------------
-    # Availability & Capacity tab (live)
-    # ------------------------------------------------------------------------
-    with tab_avail:
-        REACH = "CASE WHEN t.disconnect_count = 0 AND t.dns_failure_count = 0 THEN 1 ELSE 0 END"
-        avail = run_query(
-            f"SELECT 100.0 * SUM({REACH}) / COUNT(1) AS availability_pct "
-            f"FROM {TELEMETRY} t WHERE {WHERE}"
-        ).iloc[0]
-        st.metric("Availability (rolling window)", f"{avail['availability_pct']:.1f}%")
-        st.caption("An event is reachable when it has no disconnects and no DNS failures.")
-
-        avail_school = run_query(
-            f"SELECT t.school_name, 100.0 * SUM({REACH}) / COUNT(1) AS availability_pct "
-            f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY t.school_name ORDER BY availability_pct ASC"
-        )
-        fig = px.bar(
-            avail_school, x="school_name", y="availability_pct",
-            title="Availability by school (rolling window)",
-        )
-        fig.update_xaxes(tickangle=-30)
-        st.plotly_chart(fig, use_container_width=True)
-
-        st.divider()
-        st.subheader("Capacity — AP utilisation")
-        util_min = run_query(
-            f"SELECT date_trunc('minute', t.event_ts) AS minute, "
-            f"AVG(100.0 * t.download_mbps / a.max_theoretical_mbps) AS util_pct "
-            f"FROM {TELEMETRY} t JOIN {APS} a ON a.ap_id = t.ap_id "
-            f"WHERE {WHERE} GROUP BY 1 ORDER BY 1"
-        )
-        fig = px.line(
-            util_min, x="minute", y="util_pct", markers=True,
-            title="Avg AP utilisation per minute (% of theoretical max)",
-        )
-        st.plotly_chart(fig, use_container_width=True)
-
-        util_ap = run_query(
-            f"SELECT a.ap_id, t.school_name, t.location_label, a.ap_model, "
-            f"AVG(100.0 * t.download_mbps / a.max_theoretical_mbps) AS util_pct, "
-            f"AVG(t.connected_clients) AS avg_clients "
-            f"FROM {TELEMETRY} t JOIN {APS} a ON a.ap_id = t.ap_id "
-            f"WHERE {WHERE} GROUP BY 1, 2, 3, 4 ORDER BY util_pct DESC LIMIT 10"
-        )
-        st.dataframe(util_ap, use_container_width=True, hide_index=True)
-
-    # ------------------------------------------------------------------------
-    # Incidents tab (live correlation)
-    # ------------------------------------------------------------------------
-    with tab_inc:
-        inc_df = run_query(
-            f"SELECT i.incident_id, i.opened_at, s.school_name, i.location_label, "
-            f"i.category, i.priority, i.resolved_at, i.resolution_minutes "
-            f"FROM {CATALOG}.moe_network_raw.raw_service_incidents i "
-            f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = i.school_code "
-            f"WHERE i.opened_at >= CURRENT_TIMESTAMP() - INTERVAL 24 HOURS "
-            f"ORDER BY i.opened_at DESC"
-        )
-        if inc_df.empty:
-            st.caption("No service-desk incidents in the last 24 hours.")
-        else:
-            inc_df["label"] = inc_df.apply(
-                lambda r: f"{r['incident_id']} · {r['school_name']} · {str(r['opened_at'])[:16]} · {r['category']} ({r['priority']})",
-                axis=1,
-            )
-            sel = st.selectbox("Service-desk incident (last 24 h)", inc_df["label"].tolist())
-            row = inc_df[inc_df["label"] == sel].iloc[0]
-            st.write(
-                f"**{row['category']}** at **{row['school_name']}** — {row['location_label']} · "
-                f"priority {row['priority']} · resolved in {int(row['resolution_minutes'])} min"
-            )
-
-            opened = pd.to_datetime(row["opened_at"])
-            resolved = pd.to_datetime(row["resolved_at"])
-            lo, hi = opened - pd.Timedelta(minutes=15), resolved + pd.Timedelta(minutes=15)
-            around = run_query(
-                f"SELECT date_trunc('minute', t.event_ts) AS minute, "
-                f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
-                f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct "
-                f"FROM {TELEMETRY} t WHERE t.school_name = {quote(row['school_name'])} "
-                f"AND t.location_label = {quote(row['location_label'])} "
-                f"AND t.event_ts BETWEEN {quote(str(lo))} AND {quote(str(hi))} "
-                f"GROUP BY 1 ORDER BY 1"
-            )
-            if around.empty:
-                st.caption("The live stream does not cover this incident's time yet — history starts when the pipeline started.")
-            else:
-                fig = px.line(around, x="minute", y="avg_latency_ms", markers=True,
-                              title="Avg latency around the incident (ms)")
-                fig.add_vline(x=opened, line_dash="dash", annotation_text="opened")
-                fig.add_vline(x=resolved, line_dash="dot", annotation_text="resolved")
-                st.plotly_chart(fig, use_container_width=True)
-                fig = px.line(around, x="minute", y="avg_packet_loss_pct", markers=True,
-                              title="Avg packet loss around the incident (%)")
-                fig.add_vline(x=opened, line_dash="dash")
-                fig.add_vline(x=resolved, line_dash="dot")
-                st.plotly_chart(fig, use_container_width=True)
-
-            dur = run_query(
-                f"SELECT AVG(t.avg_latency_ms) AS lat, AVG(t.packet_loss_pct) AS loss "
-                f"FROM {TELEMETRY} t WHERE t.school_name = {quote(row['school_name'])} "
-                f"AND t.location_label = {quote(row['location_label'])} "
-                f"AND t.event_ts BETWEEN {quote(str(opened))} AND {quote(str(resolved))}"
-            )
-            base = run_query(
-                f"SELECT AVG(t.avg_latency_ms) AS lat, AVG(t.packet_loss_pct) AS loss "
-                f"FROM {TELEMETRY} t WHERE {WHERE} AND t.school_name = {quote(row['school_name'])} "
-                f"AND t.location_label = {quote(row['location_label'])}"
-            ).iloc[0]
-            m1, m2, m3, m4 = st.columns(4)
-            d_lat = f"{dur.iloc[0]['lat']:.1f} ms" if len(dur) and pd.notna(dur.iloc[0]["lat"]) else "n/a"
-            d_loss = f"{dur.iloc[0]['loss']:.2f}%" if len(dur) and pd.notna(dur.iloc[0]["loss"]) else "n/a"
-            m1.metric("Latency during incident", d_lat)
-            m2.metric("Loss during incident", d_loss)
-            m3.metric("Baseline latency (window)", f"{base['lat']:.1f} ms")
-            m4.metric("Baseline loss (window)", f"{base['loss']:.2f}%")
-
-    # ------------------------------------------------------------------------
-    # AP Health tab (same as v1; joins the AP inventory for ap_model)
-    # ------------------------------------------------------------------------
-    with tab_aps:
-        degraded_df = run_query(
-            f"SELECT a.ap_id, t.school_name, t.location_label, t.area_type, a.ap_model, "
-            f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
-            f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-            f"SUM(t.disconnect_count) AS disconnects "
-            f"FROM {TELEMETRY} t JOIN {APS} a ON a.ap_id = t.ap_id "
-            f"WHERE {WHERE} AND a.is_degraded = true "
-            f"GROUP BY a.ap_id, t.school_name, t.location_label, t.area_type, a.ap_model "
-            f"ORDER BY avg_latency_ms DESC"
-        )
-        st.caption(
-            f"{len(degraded_df)} access point(s) flagged as degraded in the inventory."
-        )
-        display = degraded_df.copy()
-        for col in ["avg_latency_ms", "avg_packet_loss_pct"]:
-            display[col] = display[col].map(lambda v: f"{v:.2f}")
-        st.dataframe(display, use_container_width=True, hide_index=True)
-
-    # ------------------------------------------------------------------------
-    # ICT & Cloud Services tab (live, extended scope): live events with
-    # asset lifecycle context, device compliance, identity health and
-    # support-demand correlation.
-    # ------------------------------------------------------------------------
-    with tab_ict:
-        TLAS = f"{CATALOG}.{SCHEMA}.telemetry_live_assets"
-        TEAMS = f"{CATALOG}.m365_raw.raw_m365_teams_activity"
-        INTUNE = f"{CATALOG}.m365_raw.raw_m365_intune_compliance"
-        ENTRA = f"{CATALOG}.m365_raw.raw_m365_entra_signins"
-        GW_CLASSROOM = f"{CATALOG}.google_workspace_raw.raw_gw_classroom_usage"
-        INC = f"{CATALOG}.moe_network_raw.raw_servicenow_incidents_exports"
-        SCHOOL_J = f" JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
-
-        st.subheader("Live quality on aging assets (Nexonius context)")
-        stage_live = run_query(
-            f"SELECT t.lifecycle_stage, COUNT(1) AS events, "
-            f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
-            f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
-            f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
-            f"100.0 * AVG(CASE WHEN t.under_warranty THEN 1.0 ELSE 0.0 END) AS pct_warranty "
-            f"FROM {TLAS} t WHERE {WHERE} GROUP BY t.lifecycle_stage ORDER BY avg_latency_ms DESC"
-        )
-        if stage_live.empty:
-            st.caption("No live events with asset context in the window yet.")
-        else:
-            fig = px.bar(
-                stage_live, x="lifecycle_stage", y="avg_latency_ms",
-                color="pct_poor_fair",
-                title="Avg live latency by asset lifecycle stage (rolling window)",
-            )
-            st.plotly_chart(fig, use_container_width=True)
-            sl_display = stage_live.copy()
-            for col in ["avg_latency_ms", "avg_packet_loss_pct", "pct_poor_fair", "pct_warranty"]:
-                sl_display[col] = sl_display[col].map(lambda v: f"{v:.2f}")
-            st.dataframe(sl_display, use_container_width=True, hide_index=True)
-            st.caption(
-                "Every live event carries its asset lifecycle context (stream-static "
-                "join to the Nexonius inventory) — aging assets visibly drag quality."
-            )
-
-        warranty_kpis = run_query(
-            f"SELECT COUNT(1) AS events, "
-            f"100.0 * AVG(CASE WHEN t.under_warranty THEN 1.0 ELSE 0.0 END) AS pct_warranty, "
-            f"AVG(CASE WHEN t.under_warranty THEN t.avg_latency_ms END) AS lat_warranty, "
-            f"AVG(CASE WHEN NOT t.under_warranty THEN t.avg_latency_ms END) AS lat_oow "
-            f"FROM {TLAS} t WHERE {WHERE}"
-        ).iloc[0]
-        w1, w2, w3 = st.columns(3)
-        w1.metric("Events on in-warranty assets", f"{warranty_kpis['pct_warranty']:.1f}%")
-        w2.metric("Latency — in warranty", f"{warranty_kpis['lat_warranty']:.1f} ms")
-        w3.metric("Latency — out of warranty", f"{warranty_kpis['lat_oow']:.1f} ms")
-
-        st.subheader("Device compliance & identity health (latest day)")
-        ci_left, ci_right = st.columns(2)
-        with ci_left:
-            comp_school = run_query(
-                f"SELECT s.school_name, "
-                f"100.0 * AVG(CASE WHEN u.compliance_state = 'compliant' THEN 1.0 ELSE 0.0 END) AS pct_compliant "
-                f"FROM {INTUNE} u{SCHOOL_J} "
-                f"WHERE u.date = (SELECT MAX(date) FROM {INTUNE}) "
-                f"GROUP BY s.school_name ORDER BY pct_compliant"
-            )
-            fig = px.bar(comp_school, x="school_name", y="pct_compliant",
-                         title="Device compliance by school (latest snapshot, %)")
-            fig.update_xaxes(tickangle=-30)
-            st.plotly_chart(fig, use_container_width=True)
-        with ci_right:
-            entra_school = run_query(
-                f"SELECT s.school_name, "
-                f"100.0 * SUM(u.failed_signins) / NULLIF(SUM(u.successful_signins + u.failed_signins), 0) AS pct_fail "
-                f"FROM {ENTRA} u{SCHOOL_J} "
-                f"WHERE u.date >= (SELECT MAX(date) - INTERVAL 6 DAY FROM {ENTRA}) "
-                f"GROUP BY s.school_name ORDER BY pct_fail DESC"
-            )
-            fig = px.bar(entra_school, x="school_name", y="pct_fail",
-                         title="Failed sign-in rate by school (last 7 days, %)")
-            fig.update_xaxes(tickangle=-30)
-            st.plotly_chart(fig, use_container_width=True)
-
-        st.subheader("Support demand vs platform usage (last 14 days)")
-        try:
-            demand = run_query(
-                f"SELECT s.school_name, COUNT(1) AS incidents, "
-                f"AVG(g.active_classes) AS avg_daily_classes, AVG(g.active_students) AS avg_daily_students "
-                f"FROM {INC} i "
-                f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = i.school_code "
-                f"JOIN {GW_CLASSROOM} g ON g.school_code = i.school_code "
-                f"  AND g.date BETWEEN TO_DATE(i.opened_at) - INTERVAL 14 DAY AND TO_DATE(i.opened_at) "
-                f"WHERE i.opened_at >= CURRENT_TIMESTAMP() - INTERVAL 14 DAY "
-                f"GROUP BY s.school_name ORDER BY incidents DESC"
-            )
-            if demand.empty:
-                st.caption("No incidents in the last 14 days to correlate.")
-            else:
-                ci1, ci2 = st.columns(2)
-                with ci1:
-                    fig = px.scatter(demand, x="avg_daily_students", y="incidents",
-                                     hover_name="school_name", size="avg_daily_classes",
-                                     title="Incidents vs Classroom usage per school (14 days)")
-                    st.plotly_chart(fig, use_container_width=True)
-                with ci2:
-                    trend = run_query(
-                        f"SELECT TO_DATE(i.opened_at) AS day, COUNT(1) AS incidents "
-                        f"FROM {INC} i WHERE i.opened_at >= CURRENT_TIMESTAMP() - INTERVAL 14 DAY "
-                        f"GROUP BY 1 ORDER BY 1"
-                    )
-                    fig = px.bar(trend, x="day", y="incidents", title="Incidents per day (14 days)")
-                    st.plotly_chart(fig, use_container_width=True)
+                st.dataframe(out_display, use_container_width=True, hide_index=True)
                 st.caption(
-                    "Cross-platform join: ServiceNow support demand vs Google Workspace "
-                    "classroom usage — spot schools where weak service drives tickets."
+                    "Before / during / after compare live telemetry ±30 minutes around "
+                    "the incident at the affected space — live history starts when the "
+                    "pipeline started, so empty phases show n/a."
                 )
-        except Exception as exc:  # noqa: BLE001
-            st.caption(f"ServiceNow incident exports not ingested yet: {exc}")
+
+                m1, m2 = st.columns(2)
+                res_kpi = run_query(
+                    f"SELECT AVG(i.resolution_minutes) AS avg_min {INC_JOIN} WHERE {INC_WINDOW}"
+                ).iloc[0]
+                m1.metric(
+                    "Avg resolution time (7 days)",
+                    f"{res_kpi['avg_min']:.0f} min" if pd.notna(res_kpi["avg_min"]) else "n/a",
+                )
+                recurring = run_query(
+                    f"SELECT s.school_name, COUNT(1) AS incidents "
+                    f"{INC_JOIN} WHERE {INC_WINDOW} GROUP BY 1 ORDER BY incidents DESC LIMIT 10"
+                )
+                m2.metric(
+                    "Site with most incidents (7 days)",
+                    recurring.iloc[0]["school_name"] if not recurring.empty else "n/a",
+                )
+
+                tr_l, tr_r = st.columns(2)
+                with tr_l:
+                    minute_lat = run_query(
+                        f"SELECT date_trunc('minute', t.event_ts) AS minute, "
+                        f"AVG(t.avg_latency_ms) AS avg_latency_ms "
+                        f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY 1 ORDER BY 1"
+                    )
+                    fig = px.line(
+                        minute_lat, x="minute", y="avg_latency_ms", markers=True,
+                        title="Ongoing monitoring — latency per minute (ms)",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+                with tr_r:
+                    minute_loss = run_query(
+                        f"SELECT date_trunc('minute', t.event_ts) AS minute, "
+                        f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct "
+                        f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY 1 ORDER BY 1"
+                    )
+                    fig = px.line(
+                        minute_loss, x="minute", y="avg_packet_loss_pct", markers=True,
+                        title="Ongoing monitoring — packet loss per minute (%)",
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
 
 except Exception as exc:  # noqa: BLE001
     st.error(f"Query failed: {exc}")
