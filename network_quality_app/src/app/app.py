@@ -418,7 +418,7 @@ try:
         GW_LICENSE = f"{CATALOG}.google_workspace_raw.raw_gw_license_activity"
         ASSETS = f"{CATALOG}.nexonius_raw.raw_assets"
         INC = f"{CATALOG}.moe_network_raw.raw_servicenow_incidents_exports"
-        SCHOOL_J = f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
+        SCHOOL_J = f" JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
 
         # Usage tables carry a date; the asset inventory does not.
         u_conds = []

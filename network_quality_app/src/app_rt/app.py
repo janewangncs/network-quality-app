@@ -616,7 +616,7 @@ try:
         ENTRA = f"{CATALOG}.m365_raw.raw_m365_entra_signins"
         GW_CLASSROOM = f"{CATALOG}.google_workspace_raw.raw_gw_classroom_usage"
         INC = f"{CATALOG}.moe_network_raw.raw_servicenow_incidents_exports"
-        SCHOOL_J = f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
+        SCHOOL_J = f" JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
 
         st.subheader("Live quality on aging assets (Nexonius context)")
         stage_live = run_query(
