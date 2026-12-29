@@ -152,7 +152,9 @@ try:
     c3.metric("Poor / fair samples", f"{kpis['pct_poor_fair']:.1f}%")
     c4.metric("Degraded APs", int(kpis["degraded_aps"]))
 
-    tab_overview, tab_classrooms, tab_aps = st.tabs(["Overview", "Classrooms", "AP Health"])
+    tab_overview, tab_zones, tab_classrooms, tab_aps = st.tabs(
+        ["Overview", "Zones", "Classrooms", "AP Health"]
+    )
 
     # ------------------------------------------------------------------------
     # Overview tab (same layout as v1)
@@ -221,6 +223,97 @@ try:
             fig = px.bar(loss_df, x="area_type", y="avg_packet_loss_pct", title="Avg packet loss by area type (%)")
             fig.update_xaxes(tickangle=-20)
             st.plotly_chart(fig, use_container_width=True)
+
+    # ------------------------------------------------------------------------
+    # Zones tab (zone-level view of network quality)
+    with tab_zones:
+        zone_left, zone_right = st.columns([3, 2])
+
+        with zone_left:
+            zone_df = run_query(
+                f"SELECT t.cluster_zone, COUNT(DISTINCT t.school_name) AS schools, "
+                f"COUNT(DISTINCT t.location_label) AS spaces, "
+                f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
+                f"COUNT(DISTINCT CASE WHEN t.is_degraded THEN t.ap_id END) AS degraded_aps "
+                f"FROM {TELEMETRY} t WHERE {WHERE} "
+                f"GROUP BY t.cluster_zone ORDER BY avg_latency_ms DESC"
+            )
+            fig = px.bar(
+                zone_df,
+                x="cluster_zone",
+                y="avg_latency_ms",
+                color="pct_poor_fair",
+                title="Avg latency by zone (ms)",
+            )
+            fig.update_xaxes(tickangle=-20)
+            st.plotly_chart(fig, use_container_width=True)
+            zdisplay = zone_df.copy()
+            for col in ["avg_latency_ms", "avg_packet_loss_pct", "pct_poor_fair"]:
+                zdisplay[col] = zdisplay[col].map(lambda v: f"{v:.2f}")
+            st.dataframe(zdisplay, use_container_width=True, hide_index=True)
+
+        with zone_right:
+            zoneq_df = run_query(
+                f"SELECT t.cluster_zone, t.network_quality, COUNT(1) AS samples "
+                f"FROM {TELEMETRY} t WHERE {WHERE} "
+                f"GROUP BY t.cluster_zone, t.network_quality"
+            )
+            fig = px.bar(
+                zoneq_df,
+                x="cluster_zone",
+                y="samples",
+                color="network_quality",
+                title="Quality mix by zone",
+            )
+            fig.update_xaxes(tickangle=-20)
+            st.plotly_chart(fig, use_container_width=True)
+
+        ztrend_df = run_query(
+            f"SELECT date_trunc('minute', t.event_ts) AS minute, t.cluster_zone, "
+            f"AVG(t.avg_latency_ms) AS avg_latency_ms "
+            f"FROM {TELEMETRY} t WHERE {WHERE} GROUP BY 1, 2 ORDER BY 1"
+        )
+        fig = px.line(
+            ztrend_df,
+            x="minute",
+            y="avg_latency_ms",
+            color="cluster_zone",
+            markers=True,
+            title="Avg latency per minute by zone (ms)",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        # ------------------------------------------------------------------
+        # Per-zone drill-down: schools in the selected zone
+        # ------------------------------------------------------------------
+        st.divider()
+        st.subheader("Drill down: a specific zone")
+
+        zone_list = run_query(
+            f"SELECT DISTINCT t.cluster_zone FROM {TELEMETRY} t WHERE {WHERE} ORDER BY 1"
+        )["cluster_zone"].tolist()
+        if not zone_list:
+            st.caption("No events in the current window — widen the live window or filters.")
+        else:
+            dd_zone = st.selectbox("Zone", zone_list)
+            zone_schools = run_query(
+                f"SELECT t.school_name, t.region, "
+                f"COUNT(DISTINCT t.location_label) AS spaces, "
+                f"COUNT(DISTINCT t.ap_id) AS aps, "
+                f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+                f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+                f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
+                f"COUNT(DISTINCT CASE WHEN t.is_degraded THEN t.ap_id END) AS degraded_aps "
+                f"FROM {TELEMETRY} t WHERE {WHERE} AND t.cluster_zone = {quote(dd_zone)} "
+                f"GROUP BY t.school_name, t.region ORDER BY avg_latency_ms DESC"
+            )
+            zs_display = zone_schools.copy()
+            for col in ["avg_latency_ms", "avg_packet_loss_pct", "pct_poor_fair"]:
+                zs_display[col] = zs_display[col].map(lambda v: f"{v:.2f}")
+            st.dataframe(zs_display, use_container_width=True, hide_index=True)
+            st.caption(f"Schools in zone {dd_zone} over the selected live window.")
 
     # ------------------------------------------------------------------------
     # Classrooms tab (same as v1)
