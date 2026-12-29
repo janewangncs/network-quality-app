@@ -1,0 +1,26 @@
+resources:
+  jobs:
+    network_exports_generator:
+      name: network-exports-generator-${workspace.current_user.domain_friendly_name}
+      tasks:
+        # 1. Simulated vendor export: new day-folders land in the volume
+        - task_key: generate-exports
+          spark_python_task:
+            python_file: ../src/ingestion/generate_vendor_exports.py
+          environment_key: default
+        # 2. Ingest what landed: Auto Loader picks up the new files exactly-once
+        - task_key: ingest-exports
+          depends_on:
+            - task_key: generate-exports
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.network_quality_ingest.id}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: '2'
+            dependencies: []
+      # Nightly at 02:30, like a vendor export schedule.
+      # (Dev-target deploys pause schedules automatically; unpause to run.)
+      schedule:
+        quartz_cron_expression: "0 30 2 * * ?"
+        timezone_id: Asia/Singapore

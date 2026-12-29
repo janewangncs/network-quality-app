@@ -1,0 +1,42 @@
+# TEMPLATE - Lakeflow Connect managed ServiceNow connector (ingestion lane:
+# managed connectors). NOT DEPLOYED: needs a UC connection with ServiceNow
+# credentials first. Uncomment `resources:` below after creating it:
+#
+#   databricks connections create \
+#     --name moe_servicenow \
+#     --connection-type SERVICENOW \
+#     --option host=<instance>.service-now.com \
+#     --option user=<api-user> \
+#     --option password='{{secret:moe_secrets/servicenow_pwd}}' \
+#     --option client_id=<oauth-client-id> \
+#     --option client_secret='{{secret:moe_secrets/servicenow_client_secret}}'
+#
+# Then `databricks bundle deploy` creates the ingestion pipeline. It lands
+# incident tables incrementally (cursor-based, SCD type 2 on request, schema
+# evolution for new columns) into workspace.moe_network_raw with a
+# raw_servicenow_ table prefix.
+#
+# The POC's synthetic `raw_service_incidents` table has exactly the shape this
+# connector produces, so downstream consumers (both apps, the incident
+# correlation tabs) switch to it with a one-line FROM change.
+#
+# --- Uncomment from here ---------------------------------------------------
+# resources:
+#   pipelines:
+#     network_quality_servicenow:
+#       name: network-quality-servicenow-${workspace.current_user.domain_friendly_name}
+#       catalog: workspace
+#       target: moe_network_raw
+#       ingestion_definition:
+#         connection_name: moe_servicenow
+#         objects:
+#           - table_key: incidents
+#             source_catalog: incidents_table
+#             source_schema: null
+#             source_table: incident
+#         destination:
+#           catalog: workspace
+#           schema: moe_network_raw
+#           table_prefix: raw_servicenow_
+#       serverless: true
+#       channel: current

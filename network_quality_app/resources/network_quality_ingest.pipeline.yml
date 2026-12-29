@@ -1,0 +1,21 @@
+resources:
+  pipelines:
+    network_quality_ingest:
+      name: network-quality-ingest-${workspace.current_user.domain_friendly_name}
+      catalog: workspace
+      target: moe_network_raw
+
+      libraries:
+        - file:
+            path: ../src/pipelines/network_quality_ingest/raw_network_exports.py
+
+      root_path: ../src/pipelines/network_quality_ingest
+
+      serverless: true
+      photon: true
+      channel: current
+
+      # Triggered after each vendor export batch (see
+      # network_exports_generator.job.yml); scheduled updates also work for
+      # nightly export cadences.
+      continuous: false
