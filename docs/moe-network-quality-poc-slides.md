@@ -77,7 +77,7 @@ Data lands in **Unity Catalog** once:
 
 One **serverless SQL warehouse** serves every consumer:
 
-- AI/BI dashboard · V1 batch app · V2 live app · SQL alerts
+- AI/BI dashboard · V1 batch app · **V3 live app** (joins raw APs, schools and incidents) · SQL alerts
 
 Full diagrams: `docs/architecture.md`
 
@@ -87,7 +87,7 @@ Full diagrams: `docs/architecture.md`
 
 - **AI/BI dashboard** — MOE Network Quality by School and Classroom
 - **V1 batch app** — 30-day history: Overview, Classrooms, Availability & Capacity, Incidents, AP Health + classroom drill-down
-- **V2 live app** — same interface on a 15-second live stream: rolling windows, shareable classroom links
+- **V3 live app** — the 15-second live stream, now with **Availability & Capacity** and **Incidents** tabs: rolling windows, shareable classroom links, AP utilisation, incident correlation
 - **SQL alert** — health rate below 40% evaluated every 5 minutes
 - **Incidents table** — ServiceNow-style incidents correlated in both apps
 
@@ -105,7 +105,7 @@ Full diagrams: `docs/architecture.md`
 # Batch and live, one data layer
 
 - **V1 (batch)** — 30-day hourly history for trends, reporting and analysis
-- **V2 (live)** — the same interface on a rolling window, auto-refreshing every 15 seconds for operations
+- **V3 (live)** — the same interface on a rolling window, auto-refreshing every 15 seconds for operations, plus availability, capacity and incident correlation
 
 Same governed tables, same measures, two time horizons.
 

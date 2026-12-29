@@ -1,9 +1,9 @@
-# MOE Network Quality — Architecture (V1 Batch + V2 Real-Time)
+# MOE Network Quality — Architecture (V1 Batch + V3 Real-Time)
 
 Two versions share one GitHub repo and one SQL warehouse:
 
 - **V1 (batch)** — seeded synthetic telemetry, written once as Delta tables, consumed by an AI/BI dashboard and a Streamlit app.
-- **V2 (real-time)** — a continuously running Lakeflow Spark Declarative Pipeline streams new synthetic events into a live streaming table, consumed by a second Streamlit app that auto-refreshes every 15 seconds.
+- **V3 (real-time; supersedes v2)** — a continuously running Lakeflow Spark Declarative Pipeline streams new synthetic events into a live streaming table, consumed by a second Streamlit app that auto-refreshes every 15 seconds. V3 = the v2 live app plus **Availability & Capacity** and **Incidents** tabs, which additionally join the raw AP inventory, schools and service-desk incidents through the same warehouse.
 
 ## Combined overview
 
@@ -12,17 +12,18 @@ flowchart TB
     subgraph REPO["GitHub: janewangncs/network-quality-app"]
         direction LR
         B1["DAB bundle 1: network_quality_app<br/>v1 app + v2 pipeline + continuous schedule"]
-        B2["DAB bundle 2: network_quality_rt<br/>v2 app (one Git-backed app per bundle)"]
+        B2["DAB bundle 2: network_quality_rt<br/>v3 live app (one Git-backed app per bundle)"]
     end
 
     subgraph UC["Unity Catalog"]
-        subgraph RAW["workspace.moe_network_raw — V1 batch (seed 2026, 30 days hourly)"]
+        subgraph RAW["workspace.moe_network_raw — V1 batch + shared dimensions (APs, schools, incidents)"]
             TEL[(raw_network_telemetry)]
             AP[(raw_network_access_points)]
             SCH[(raw_schools)]
             SITE[(raw_network_sites)]
+            INC[(raw_service_incidents)]
         end
-        subgraph RT["workspace.moe_network_rt — V2 streaming"]
+        subgraph RT["workspace.moe_network_rt — V3 streaming"]
             LIVE[(telemetry_live)]
         end
     end
@@ -41,7 +42,7 @@ flowchart TB
 
     DASH["AI/BI Dashboard<br/>MOE Network Quality by School and Classroom"]
     APPV1["Streamlit App V1: moe-nq-jane-wang"]
-    APPV2["Streamlit App V2: moe-nq-rt-jane-wang<br/>15s auto-refresh, rolling windows"]
+    APPV2["Streamlit App V3: moe-nq-rt-jane-wang<br/>15s live refresh, rolling windows<br/>+ Availability & Capacity, Incidents tabs<br/>(joins raw APs / schools / incidents)"]
 
     RAW --> WH
     RT --> WH
@@ -99,14 +100,14 @@ Key points:
 - The dashboard and the v1 app both query the same four raw tables through one serverless SQL warehouse.
 - The app joins telemetry to schools, sites and APs in SQL; filters cover school, zone, area type and date range.
 
-## V2 — Streaming (real-time) architecture
+## V3 — Real-time architecture (v2 streaming core + availability/capacity + incidents)
 
 ```mermaid
 flowchart LR
     RATE["Spark rate source<br/>1 event/sec"]
 
     subgraph STATIC["Static dimensions (stream-static join)"]
-        AP[("raw_network_access_points<br/>360 APs, is_degraded flag")]
+        AP[("raw_network_access_points<br/>360 APs, is_degraded,<br/>max_theoretical_mbps")]
         SCH[("raw_schools<br/>names, zones, base latency")]
     end
 
@@ -118,8 +119,9 @@ flowchart LR
     LIVE[("Unity Catalog<br/>workspace.moe_network_rt.telemetry_live")]
 
     WH["Serverless SQL Warehouse"]
-    APP["Streamlit App V2: moe-nq-rt-jane-wang<br/>streamlit-autorefresh 15s, cache ttl 10s,<br/>windows 5/15/30/60 min"]
-    SP2["App service principal<br/>(USE CATALOG + SELECT on moe_network_rt,<br/>CAN_USE warehouse)"]
+    INC[("raw_service_incidents<br/>ServiceNow-style incidents<br/>(last 24 h)")]
+    APP["Streamlit App V3: moe-nq-rt-jane-wang<br/>streamlit-autorefresh 15s, cache ttl 10s,<br/>windows 5/15/30/60 min · tabs:<br/>Overview / Zones / Classrooms /<br/>Availability & Capacity / Incidents / AP Health"]
+    SP2["App service principal<br/>(USE CATALOG + SELECT on moe_network_rt<br/>AND moe_network_raw, CAN_USE warehouse)"]
 
     RATE -->|"streaming append"| SLIVE
     AP -->|"broadcast static join"| SLIVE
@@ -128,6 +130,7 @@ flowchart LR
     JOB -->|"keeps running"| PIPE
 
     LIVE --> WH
+    INC --> WH
     APP -->|"statement_execution API"| WH
     WH --> APP
     SP2 -.->|"authenticates app queries"| APP
@@ -138,6 +141,7 @@ Key points:
 - The pipeline is a **streaming table** fed by a rate source; each event is joined (broadcast, stream-static) to the real v1 school/AP universe, so degraded APs and school base latencies carry over.
 - Continuous execution is driven by a **continuous schedule job**, not by the legacy `continuous: true` spec field.
 - The app reads **one denormalized table** (no joins at query time), enabling fast rolling-window KPIs, a per-minute latency trend, worst schools/APs, a live event feed and a last-event liveness banner.
+- **V3 additions** — the Availability & Capacity tab joins `raw_network_access_points` (utilisation vs theoretical max); the Incidents tab joins `raw_service_incidents` + `raw_schools` for last-24h incidents and around-incident telemetry — all through the same warehouse and service-principal grants.
 
 ## Delivery and deployment
 
@@ -146,7 +150,7 @@ flowchart LR
     GH["GitHub repo<br/>janewangncs/network-quality-app"]
     subgraph DABS["Declarative Automation Bundles (DABs)"]
         B1["bundle: network_quality_app<br/>- v1 app (Git-backed)<br/>- v2 SDP pipeline<br/>- v2 continuous schedule job"]
-        B2["bundle: network_quality_rt<br/>- v2 app (Git-backed)"]
+        B2["bundle: network_quality_rt<br/>- v3 live app (Git-backed)"]
     end
     APPS["Databricks Apps platform<br/>"]
     GW["Git folder<br/>"]
@@ -162,4 +166,4 @@ flowchart LR
 Notes:
 
 - Both apps are **Git-backed**: each app declares `git_repository` + `git_source` in its bundle, and deployments are cut from `main` (workspace policy: apps must deploy from Git; one Git-backed app per bundle — hence two bundles).
-- The v1 app is intentionally untouched by v2; v2 layers on top of it, reusing the v1 dimension tables.
+- The v1 app is intentionally untouched by v3; v3 layers on top of v1, reusing the v1 dimension tables (APs, schools, incidents).
