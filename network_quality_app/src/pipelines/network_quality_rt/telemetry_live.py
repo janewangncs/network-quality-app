@@ -1,9 +1,15 @@
 """Live synthetic MOE network telemetry generator (v2).
 
-Streaming table `telemetry_live` emits one synthetic AP telemetry event per
-second, drawn from the real school/AP universe in `moe_network_raw`, with
-realistic latency, loss, jitter and quality distributions. Continuously
-refreshed by the always-on pipeline schedule.
+Streaming tables over the real school/AP universe in `moe_network_raw`:
+
+- `telemetry_live` emits one synthetic AP telemetry event per second with
+  realistic latency, loss, jitter and quality distributions.
+- `telemetry_live_assets` (v2 enhancement, extended scope) streams
+  `telemetry_live` joined to the Nexonius asset inventory, so every live
+  event carries its asset lifecycle context (asset id, lifecycle stage,
+  warranty status) - the live side of the asset-to-incident story.
+
+Continuously refreshed by the always-on pipeline schedule.
 """
 
 from pyspark import pipelines as dp
@@ -115,5 +121,48 @@ def telemetry_live():
             "connected_clients", "avg_signal_strength_dbm", "avg_latency_ms",
             "jitter_ms", "packet_loss_pct", "download_mbps", "upload_mbps",
             "disconnect_count", "dns_failure_count", "network_quality",
+        )
+    )
+
+
+@dp.table(
+    name="telemetry_live_assets",
+    comment=(
+        "Live telemetry enriched with Nexonius asset lifecycle context "
+        "(asset id, stage, warranty status) - stream-static join, one row "
+        "per live event."
+    ),
+)
+def telemetry_live_assets():
+    """Stream telemetry_live joined to the Nexonius asset inventory.
+
+    The assets table is small (one row per AP), so a broadcast stream-static
+    join adds lifecycle context to every live event without changing the
+    core telemetry stream. `under_warranty` is evaluated against the event
+    timestamp so historical rows stay correct.
+    """
+    assets = (
+        spark.read.table("workspace.nexonius_raw.raw_assets")
+        .select(
+            "asset_id", "ap_id", "asset_type", "model", "lifecycle_stage",
+            "warranty_end", "replacement_due",
+        )
+    )
+
+    return (
+        spark.readStream.table("LIVE telemetry_live")
+        .join(F.broadcast(assets), "ap_id")
+        .withColumn(
+            "under_warranty",
+            F.col("warranty_end").cast("date") > F.col("event_ts").cast("date"),
+        )
+        .select(
+            "event_ts", "telemetry_timestamp", "ap_id", "site_id",
+            "location_label", "area_type", "school_code", "school_name",
+            "cluster_zone", "is_degraded", "connected_clients",
+            "avg_latency_ms", "jitter_ms", "packet_loss_pct",
+            "disconnect_count", "dns_failure_count", "network_quality",
+            "asset_id", "asset_type", "model", "lifecycle_stage",
+            "warranty_end", "replacement_due", "under_warranty",
         )
     )

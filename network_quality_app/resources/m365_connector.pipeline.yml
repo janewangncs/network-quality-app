@@ -1,0 +1,63 @@
+# TEMPLATE - Microsoft 365 managed connector (Lakeflow Connect)
+# ------------------------------------------------------------
+# Brings M365 audit + DLP tables into Unity Catalog:
+#   audit_azure_active_directory, audit_exchange, audit_sharepoint,
+#   audit_general, dlp_all
+# Covers the audit/compliance side of the M365 scope. Usage & performance
+# reports (Teams call records, Intune devices, Cloud PC) are pulled by
+# ../src/ingestion/graph_usage_pull.py.
+#
+# TO ACTIVATE:
+#   1. Create a UC connection (Catalog Explorer or CLI) storing the
+#      Microsoft Entra app credentials - see the M365 connector's
+#      "Create a connection" page for the exact connection type and
+#      options (the Entra tenant_id / client_id / client_secret pattern).
+#      (dlp_all additionally needs ActivityFeed.ReadDlp on the Entra app.)
+#   2. Uncomment everything below, add this file to the include list in
+#      databricks.yml, and run: databricks bundle deploy --target dev
+#
+# Source tables below are the five tables the M365 connector supports
+# (verified against the Lakeflow Connect Microsoft 365 docs): the four
+# audit streams plus DLP events.
+
+# resources:
+#   pipelines:
+#     network_quality_m365:
+#       name: network-quality-m365-${workspace.current_user.domain_friendly_name}
+#       catalog: workspace
+#       schema: m365_raw
+#       ingestion_definition:
+#         connection_name: moe_m365
+#         objects:
+#           - table:
+#               source_schema: default
+#               source_table: audit_azure_active_directory
+#               destination_catalog: workspace
+#               destination_schema: m365_raw
+#               destination_table: raw_m365_audit_azure_active_directory
+#           - table:
+#               source_schema: default
+#               source_table: audit_exchange
+#               destination_catalog: workspace
+#               destination_schema: m365_raw
+#               destination_table: raw_m365_audit_exchange
+#           - table:
+#               source_schema: default
+#               source_table: audit_sharepoint
+#               destination_catalog: workspace
+#               destination_schema: m365_raw
+#               destination_table: raw_m365_audit_sharepoint
+#           - table:
+#               source_schema: default
+#               source_table: audit_general
+#               destination_catalog: workspace
+#               destination_schema: m365_raw
+#               destination_table: raw_m365_audit_general
+#           - table:
+#               source_schema: default
+#               source_table: dlp_all
+#               destination_catalog: workspace
+#               destination_schema: m365_raw
+#               destination_table: raw_m365_dlp_all
+#       serverless: true
+#       channel: current

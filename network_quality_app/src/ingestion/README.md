@@ -1,7 +1,10 @@
 # Ingestion - bringing school network & ICT infrastructure data into Databricks
 
 This package implements the ingestion architecture from the POC deck:
-five school / ICT sources, five ingestion patterns, one governed landing zone.
+nine school / ICT sources across five ingestion patterns, one governed
+landing zone - the five original MOE network sources plus an extended data
+scope (Microsoft 365, Google Workspace, AWS, Nexonious), each mapped to the
+use cases it serves (see "Use cases the extended data scope unlocks").
 
 ## What runs today (POC)
 
@@ -19,6 +22,10 @@ five school / ICT sources, five ingestion patterns, one governed landing zone.
 | Performance probes / agents | **Message bus** (Kafka / Kinesis / Pub/Sub) → streaming table | `kafka_ingest.py` (template - needs a UC connection) |
 | Firewall / gateway | **Push ingestion** (syslog collector → Zerobus Ingest endpoint) | Platform-side: create the push endpoint + service principal, land into the same landing schema |
 | On-prem / legacy ICT | **Push or scheduled files** - no broker infrastructure needed | Same as the two lanes above, pointed at the on-prem bridge |
+| Microsoft 365 (Teams, Outlook, Intune, device mgmt, Cloud PC) | **Lakeflow Connect managed M365 connector** (Entra ID / Exchange / SharePoint / general audit + DLP tables) + **custom Graph API pull** for usage & performance reports | `resources/m365_connector.pipeline.yml` + `graph_usage_pull.py` (templates) |
+| Google Workspace (Workspace, Classroom, Gmail) | **Managed Google Workspace connector** - audit activity (Beta) + **Gmail connector** (Beta) | `resources/google_workspace_connector.pipeline.yml` (template) |
+| AWS (ServiceNow ITSM exports, network telemetry, managed assets) | **Files + Auto Loader** from S3 via a UC external location - the same runnable lane, just a path swap; ServiceNow also reachable directly via the managed connector | `network_quality_ingest` pipeline (path swap) + `servicenow_connector.pipeline.yml` |
+| Nexonious (IT asset tracking & lifecycle) | **Custom REST API pull** (no managed connector; check community connectors first) into bronze tables | Same pull-loop shape as `graph_usage_pull.py` |
 
 ## Design rules
 
@@ -31,6 +38,62 @@ five school / ICT sources, five ingestion patterns, one governed landing zone.
 3. **Credentials never live in code.** Every external lane authenticates via
    a Unity Catalog connection (or a service credential); grants follow the
    same least-privilege SP model the apps use.
+
+## Extended data scope (added December 2026)
+
+Four more source systems join the original five. Each maps onto an existing
+pattern, so the platform work stays the same - only connections change:
+
+1. **Azure / Microsoft 365** - Teams, Outlook, Intune, device management and
+   Cloud PC usage/performance. Managed connector covers audit + DLP tables
+   (Entra ID, Exchange, SharePoint, general); a small Graph API pull job
+   brings the usage & performance reports (Teams call records, Intune
+   managed devices, Cloud PC reports) the audit tables do not.
+2. **Google Cloud / Google Workspace** - Workspace, Classroom and Gmail for
+   teachers and students. Managed Google Workspace connector (audit
+   activity) and Gmail connector, both Beta (workspace preview must be
+   enabled by an admin).
+3. **AWS** - hosts ServiceNow ITSM data (incidents, service requests,
+   knowledge base), network telemetry and managed asset data. Because the
+   data already lands in S3, the **files + Auto Loader** lane consumes it
+   with a UC external location - the exact pipeline that runs today, with a
+   path swap. ServiceNow is also reachable directly through the managed
+   ServiceNow connector template.
+4. **Nexonious** - IT asset tracking and lifecycle management. No managed
+   connector: a scheduled REST pull job (the `graph_usage_pull.py` shape)
+   lands assets and lifecycle events as bronze tables, joining to the
+   network model on school/site/device identifiers.
+
+All four land through the same rules: raw-first bronze tables, Unity
+Catalog connections for credentials, and consumers join them through the
+shared warehouse without per-consumer integration work.
+
+## Use cases the extended data scope unlocks
+
+| Platform | Main data domains | Example datasets for analysis | Primary use cases |
+| --- | --- | --- | --- |
+| Azure / Microsoft 365 | Teams, Outlook, Intune, device management, Cloud PC, usage and performance | Teams activity, Outlook/mailbox usage, Intune device compliance, Windows 365 Cloud PC inventory/performance, Entra ID sign-in logs | End-user computing adoption, device health, Cloud PC performance, collaboration trends |
+| Google Cloud / Google Workspace | Google Workspace, Google Classroom, Gmail | Classroom usage, Gmail usage, Workspace license/activity, teacher/student collaboration activity | Education platform adoption, usage patterns, support demand correlation |
+| AWS | ServiceNow ITSM, network telemetry, managed asset data | Incidents, service requests, knowledge-base usage, network availability, latency, packet loss, AP status, managed asset inventory | Incident analytics, root-cause correlation, network service health, asset-to-incident mapping |
+| Nexonius | IT asset tracking and lifecycle management | Asset inventory, ownership, lifecycle stage, warranty, assignment, retirement status | Asset lifecycle, compliance, refresh planning, device-to-user or device-to-site mapping |
+
+### Where each example dataset lands
+
+| Dataset | Ingestion route | Bronze landing |
+| --- | --- | --- |
+| Teams activity, Outlook/mailbox usage, Entra ID sign-in logs | Managed M365 connector (`audit_exchange`, `audit_azure_active_directory`, `audit_general`; sign-in logs also via the Microsoft Graph Logs connector) | `m365_raw.raw_m365_audit_*` |
+| Intune device compliance, Cloud PC inventory/performance, Teams call quality | `graph_usage_pull.py` (Graph usage & performance pull) → Auto Loader lane | JSON lines → bronze via the same Auto Loader pattern |
+| Classroom usage, Gmail usage, Workspace license/activity, collaboration | Managed Google Workspace connector (`classroom`, `gmail`, `user_accounts`, `login`, `groups`) | `google_workspace_raw.raw_gw_*` |
+| Incidents, service requests, KB usage, network availability/latency/packet loss/AP status | S3 exports → files + Auto Loader (path swap); ServiceNow direct via managed connector | `moe_network_raw` (`raw_network_*`, `raw_servicenow_*`) |
+| Managed asset inventory, network telemetry assets | S3 exports → files + Auto Loader (path swap) | `moe_network_raw` (`raw_network_sites`, `raw_network_access_points` shapes) |
+| Asset inventory, ownership, lifecycle stage, warranty, assignment, retirement | Scheduled REST pull (`graph_usage_pull.py` shape) | `nexonius_raw.raw_assets`, `raw_asset_lifecycle` (created on activation) |
+
+### Cross-platform joins the POC can demonstrate
+
+- **Device-to-user / device-to-site** — Nexonious assets + Intune managed devices + the network site/AP inventory, keyed on device and site identifiers
+- **Asset-to-incident mapping** — ServiceNow incidents + Nexonius asset lifecycle (was the failing asset under warranty? due for refresh?)
+- **Root-cause correlation** — incidents + network telemetry (availability, latency, packet loss, AP status); the v3 app's Incidents / Availability tabs already demonstrate this pattern on the network side
+- **Support demand correlation** — Workspace/Classroom/Gmail usage patterns vs service-desk incident volumes by school and time
 
 ## Swapping in real sources
 

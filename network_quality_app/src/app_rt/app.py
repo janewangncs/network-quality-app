@@ -152,8 +152,9 @@ try:
     c3.metric("Poor / fair samples", f"{kpis['pct_poor_fair']:.1f}%")
     c4.metric("Degraded APs", int(kpis["degraded_aps"]))
 
-    tab_overview, tab_zones, tab_classrooms, tab_avail, tab_inc, tab_aps = st.tabs(
-        ["Overview", "Zones", "Classrooms", "Availability & Capacity", "Incidents", "AP Health"]
+    tab_overview, tab_zones, tab_classrooms, tab_avail, tab_inc, tab_aps, tab_ict = st.tabs(
+        ["Overview", "Zones", "Classrooms", "Availability & Capacity", "Incidents", "AP Health",
+         "ICT & Cloud Services"]
     )
 
     # ------------------------------------------------------------------------
@@ -602,6 +603,122 @@ try:
         for col in ["avg_latency_ms", "avg_packet_loss_pct"]:
             display[col] = display[col].map(lambda v: f"{v:.2f}")
         st.dataframe(display, use_container_width=True, hide_index=True)
+
+    # ------------------------------------------------------------------------
+    # ICT & Cloud Services tab (live, extended scope): live events with
+    # asset lifecycle context, device compliance, identity health and
+    # support-demand correlation.
+    # ------------------------------------------------------------------------
+    with tab_ict:
+        TLAS = f"{CATALOG}.{SCHEMA}.telemetry_live_assets"
+        TEAMS = f"{CATALOG}.m365_raw.raw_m365_teams_activity"
+        INTUNE = f"{CATALOG}.m365_raw.raw_m365_intune_compliance"
+        ENTRA = f"{CATALOG}.m365_raw.raw_m365_entra_signins"
+        GW_CLASSROOM = f"{CATALOG}.google_workspace_raw.raw_gw_classroom_usage"
+        INC = f"{CATALOG}.moe_network_raw.raw_servicenow_incidents_exports"
+        SCHOOL_J = f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
+
+        st.subheader("Live quality on aging assets (Nexonius context)")
+        stage_live = run_query(
+            f"SELECT t.lifecycle_stage, COUNT(1) AS events, "
+            f"AVG(t.avg_latency_ms) AS avg_latency_ms, "
+            f"AVG(t.packet_loss_pct) AS avg_packet_loss_pct, "
+            f"100.0 * {POOR_FAIR} / COUNT(1) AS pct_poor_fair, "
+            f"100.0 * AVG(CASE WHEN t.under_warranty THEN 1.0 ELSE 0.0 END) AS pct_warranty "
+            f"FROM {TLAS} t WHERE {WHERE} GROUP BY t.lifecycle_stage ORDER BY avg_latency_ms DESC"
+        )
+        if stage_live.empty:
+            st.caption("No live events with asset context in the window yet.")
+        else:
+            fig = px.bar(
+                stage_live, x="lifecycle_stage", y="avg_latency_ms",
+                color="pct_poor_fair",
+                title="Avg live latency by asset lifecycle stage (rolling window)",
+            )
+            st.plotly_chart(fig, use_container_width=True)
+            sl_display = stage_live.copy()
+            for col in ["avg_latency_ms", "avg_packet_loss_pct", "pct_poor_fair", "pct_warranty"]:
+                sl_display[col] = sl_display[col].map(lambda v: f"{v:.2f}")
+            st.dataframe(sl_display, use_container_width=True, hide_index=True)
+            st.caption(
+                "Every live event carries its asset lifecycle context (stream-static "
+                "join to the Nexonius inventory) — aging assets visibly drag quality."
+            )
+
+        warranty_kpis = run_query(
+            f"SELECT COUNT(1) AS events, "
+            f"100.0 * AVG(CASE WHEN t.under_warranty THEN 1.0 ELSE 0.0 END) AS pct_warranty, "
+            f"AVG(CASE WHEN t.under_warranty THEN t.avg_latency_ms END) AS lat_warranty, "
+            f"AVG(CASE WHEN NOT t.under_warranty THEN t.avg_latency_ms END) AS lat_oow "
+            f"FROM {TLAS} t WHERE {WHERE}"
+        ).iloc[0]
+        w1, w2, w3 = st.columns(3)
+        w1.metric("Events on in-warranty assets", f"{warranty_kpis['pct_warranty']:.1f}%")
+        w2.metric("Latency — in warranty", f"{warranty_kpis['lat_warranty']:.1f} ms")
+        w3.metric("Latency — out of warranty", f"{warranty_kpis['lat_oow']:.1f} ms")
+
+        st.subheader("Device compliance & identity health (latest day)")
+        ci_left, ci_right = st.columns(2)
+        with ci_left:
+            comp_school = run_query(
+                f"SELECT s.school_name, "
+                f"100.0 * AVG(CASE WHEN u.compliance_state = 'compliant' THEN 1.0 ELSE 0.0 END) AS pct_compliant "
+                f"FROM {INTUNE} u{SCHOOL_J} "
+                f"WHERE u.date = (SELECT MAX(date) FROM {INTUNE}) "
+                f"GROUP BY s.school_name ORDER BY pct_compliant"
+            )
+            fig = px.bar(comp_school, x="school_name", y="pct_compliant",
+                         title="Device compliance by school (latest snapshot, %)")
+            fig.update_xaxes(tickangle=-30)
+            st.plotly_chart(fig, use_container_width=True)
+        with ci_right:
+            entra_school = run_query(
+                f"SELECT s.school_name, "
+                f"100.0 * SUM(u.failed_signins) / NULLIF(SUM(u.successful_signins + u.failed_signins), 0) AS pct_fail "
+                f"FROM {ENTRA} u{SCHOOL_J} "
+                f"WHERE u.date >= (SELECT MAX(date) - INTERVAL 6 DAY FROM {ENTRA}) "
+                f"GROUP BY s.school_name ORDER BY pct_fail DESC"
+            )
+            fig = px.bar(entra_school, x="school_name", y="pct_fail",
+                         title="Failed sign-in rate by school (last 7 days, %)")
+            fig.update_xaxes(tickangle=-30)
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("Support demand vs platform usage (last 14 days)")
+        try:
+            demand = run_query(
+                f"SELECT s.school_name, COUNT(1) AS incidents, "
+                f"AVG(g.active_classes) AS avg_daily_classes, AVG(g.active_students) AS avg_daily_students "
+                f"FROM {INC} i "
+                f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = i.school_code "
+                f"JOIN {GW_CLASSROOM} g ON g.school_code = i.school_code "
+                f"  AND g.date BETWEEN TO_DATE(i.opened_at) - INTERVAL 14 DAY AND TO_DATE(i.opened_at) "
+                f"WHERE i.opened_at >= CURRENT_TIMESTAMP() - INTERVAL 14 DAY "
+                f"GROUP BY s.school_name ORDER BY incidents DESC"
+            )
+            if demand.empty:
+                st.caption("No incidents in the last 14 days to correlate.")
+            else:
+                ci1, ci2 = st.columns(2)
+                with ci1:
+                    fig = px.scatter(demand, x="avg_daily_students", y="incidents",
+                                     hover_name="school_name", size="avg_daily_classes",
+                                     title="Incidents vs Classroom usage per school (14 days)")
+                    st.plotly_chart(fig, use_container_width=True)
+                with ci2:
+                    trend = run_query(
+                        f"SELECT TO_DATE(i.opened_at) AS day, COUNT(1) AS incidents "
+                        f"FROM {INC} i WHERE i.opened_at >= CURRENT_TIMESTAMP() - INTERVAL 14 DAY "
+                        f"GROUP BY 1 ORDER BY 1"
+                    )
+                    fig = px.bar(trend, x="day", y="incidents", title="Incidents per day (14 days)")
+                    st.plotly_chart(fig, use_container_width=True)
+                st.caption(
+                    "Cross-platform join: ServiceNow support demand vs Google Workspace "
+                    "classroom usage — spot schools where weak service drives tickets."
+                )
+        except Exception as exc:  # noqa: BLE001
+            st.caption(f"ServiceNow incident exports not ingested yet: {exc}")
 
 except Exception as exc:  # noqa: BLE001
     st.error(f"Query failed: {exc}")

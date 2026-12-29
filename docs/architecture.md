@@ -1,9 +1,66 @@
-# MOE Network Quality — Architecture (V1 Batch + V3 Real-Time)
+# MOE Network Quality — Architecture (Ingestion + V1 Batch + V3 Real-Time)
 
-Two versions share one GitHub repo and one SQL warehouse:
+Three layers share one GitHub repo and one SQL warehouse:
 
 - **V1 (batch)** — seeded synthetic telemetry, written once as Delta tables, consumed by an AI/BI dashboard and a Streamlit app.
 - **V3 (real-time; supersedes v2)** — a continuously running Lakeflow Spark Declarative Pipeline streams new synthetic events into a live streaming table, consumed by a second Streamlit app that auto-refreshes every 15 seconds. V3 = the v2 live app plus **Availability & Capacity** and **Incidents** tabs, which additionally join the raw AP inventory, schools and service-desk incidents through the same warehouse.
+- **Ingestion layer** — brings the five school / ICT sources into Databricks through a governed landing zone: a runnable **files + Auto Loader** lane (vendor-export generator job + `network-quality-ingest` pipeline landing the bronze `raw_network_telemetry_exports` table), plus code-ready templates for the ServiceNow managed connector and the Kafka/Kinesis/Pub/Sub bus lane. **Extended scope**: Microsoft 365, Google Workspace, AWS and Nexonious (see `src/ingestion/README.md`).
+
+## Ingestion — getting school network & ICT data into Databricks
+
+```mermaid
+flowchart LR
+    subgraph POC["Runnable today — files + Auto Loader lane"]
+        GEN["Job: network-exports-generator<br/>nightly 02:30 SGT (paused in dev)<br/>simulates vendor export:<br/>per-day CSV, idempotent"]
+        VOL[("UC volume network_exports/telemetry/<br/>30 day-folders, 259,200 rows")]
+        ING["SDP pipeline: network-quality-ingest<br/>(serverless, triggered after export)<br/>Auto Loader: exactly-once, type inference,<br/>schema evolution, _rescued_data, _ingested_at"]
+        BRZ[("raw_network_telemetry_exports<br/>bronze streaming table")]
+    end
+
+    NM["Network / wireless management exports<br/>(S3 / ADLS / GCS in production)"] -.->|"same pipeline, path swap"| ING
+    SN["Service desk (ServiceNow)"] -.->|"Lakeflow Connect managed connector<br/>(DAB template: servicenow_connector.pipeline.yml)"| BRZ
+    BUS["Probes / agents via Kafka / Kinesis / Pub/Sub<br/>(streaming-table template: kafka_ingest.py)"] -.->|"UC connection, no credentials in code"| BRZ
+    FW["Firewall / gateway syslog<br/>(syslog collector push endpoint)"] -.->|"push ingestion"| BRZ
+
+    subgraph EXT["Extended scope (added Dec 2026)"]
+        M365["Microsoft 365<br/>(Teams, Outlook, Intune,<br/>device mgmt, Cloud PC)"]
+        GW["Google Workspace<br/>(Workspace, Classroom, Gmail)"]
+        AWS["AWS: ServiceNow ITSM,<br/>network telemetry, managed assets"]
+        NEX["Nexonious<br/>(IT asset tracking &amp; lifecycle)"]
+    end
+
+    M365 -.->|"managed M365 connector (audit/DLP)<br/>+ Graph API pull (usage/performance)<br/>(templates: m365_connector.pipeline.yml, graph_usage_pull.py)"| LZ
+    GW -.->|"managed Google Workspace + Gmail connectors<br/>(Beta; template: google_workspace_connector.pipeline.yml)"| LZ
+    AWS -.->|"S3 exports via UC external location<br/>— same Auto Loader lane, path swap"| ING
+    NEX -.->|"scheduled REST pull (graph_usage_pull.py shape)"| LZ
+
+    LZ[("UC bronze landing zone<br/>(moe_network_raw · m365_raw · google_workspace_raw)")]
+    LZ --> WH2
+
+    GEN --> VOL
+    VOL --> ING
+    ING --> BRZ
+    BRZ --> WH2["Serverless SQL Warehouse<br/>same warehouse, same consumers as v1 / v2 / v3"]
+```
+
+Key points:
+
+- **Land raw first**: every lane writes append-only bronze tables; everything downstream is rebuildable. **The table shapes are the contract** — sources land in the existing `raw_network_*` shapes, so no consumer (dashboard, apps, alert) changes when a real source replaces a synthetic one.
+- **Verified exactly-once**: two consecutive updates — the second landed zero new rows; per-school latency/loss/row-count reconciliation against `raw_network_telemetry` matched on all 15 schools with full 20-column parity (types are upgrades: real timestamp/date/int).
+- **No new grants**: the bronze table lives in `moe_network_raw`, where the apps' service principals already hold schema-scoped SELECT — v1, v2 and v3 consumers can read it immediately.
+- **Credentials never in code**: the connector and bus lanes authenticate through Unity Catalog connections; the push lane through a service principal.
+- **Extended scope (Dec 2026)**: Microsoft 365 (managed connector for audit/DLP + Graph pull for Teams/Intune/Cloud PC usage & performance), Google Workspace (managed connector, Beta), AWS (S3 → the same Auto Loader lane via a UC external location; ServiceNow direct via connector), and Nexonious (custom REST pull). All four land through the same rules — see `src/ingestion/README.md`.
+
+### Extended scope — analysis use cases
+
+| Platform | Primary use cases | Example datasets | Data lands in |
+| --- | --- | --- | --- |
+| Azure / Microsoft 365 | End-user computing adoption, device health, Cloud PC performance, collaboration trends | Teams activity, Outlook/mailbox usage, Intune device compliance, Cloud PC inventory/performance, Entra ID sign-in logs | `m365_raw` (connector audit tables + Graph pull bronze) |
+| Google Cloud / Google Workspace | Education platform adoption, usage patterns, support demand correlation | Classroom usage, Gmail usage, Workspace license/activity, teacher/student collaboration | `google_workspace_raw` |
+| AWS (ServiceNow ITSM, network telemetry, assets) | Incident analytics, root-cause correlation, network service health, asset-to-incident mapping | Incidents, service requests, KB usage, network availability/latency/packet loss, AP status, asset inventory | `moe_network_raw` (`raw_network_*`, `raw_servicenow_*`) |
+| Nexonius | Asset lifecycle, compliance, refresh planning, device-to-user / device-to-site mapping | Asset inventory, ownership, lifecycle stage, warranty, assignment, retirement | `nexonius_raw` (REST pull bronze) |
+
+The cross-platform joins these enable — device-to-site (Nexonious + Intune + AP inventory), asset-to-incident (ServiceNow + lifecycle), root-cause correlation (incidents + telemetry, already shown by the v3 Incidents/Availability tabs), and support-demand vs platform usage — all run through the same warehouse, so the v1/v2/v3 consumers can pick them up without new integration work.
 
 ## Combined overview
 
@@ -11,13 +68,20 @@ Two versions share one GitHub repo and one SQL warehouse:
 flowchart TB
     subgraph REPO["GitHub: janewangncs/network-quality-app"]
         direction LR
-        B1["DAB bundle 1: network_quality_app<br/>v1 app + v2 pipeline + continuous schedule"]
+        B1["DAB bundle 1: network_quality_app<br/>v1 app + v2 pipeline + continuous schedule<br/>+ ingest pipeline + exports generator job"]
         B2["DAB bundle 2: network_quality_rt<br/>v3 live app (one Git-backed app per bundle)"]
+    end
+
+    subgraph INGEST["Ingestion lane (files + Auto Loader)"]
+        GENJOB["network-exports-generator job<br/>(nightly 02:30 SGT; export then ingest)"]
+        VOL[(network_exports volume<br/>per-day CSV folders)]
+        INGP["SDP pipeline network-quality-ingest<br/>(Auto Loader, exactly-once)"]
     end
 
     subgraph UC["Unity Catalog"]
         subgraph RAW["workspace.moe_network_raw — V1 batch + shared dimensions (APs, schools, incidents)"]
             TEL[(raw_network_telemetry)]
+            BRZ[(raw_network_telemetry_exports)]
             AP[(raw_network_access_points)]
             SCH[(raw_schools)]
             SITE[(raw_network_sites)]
@@ -31,6 +95,10 @@ flowchart TB
     RATE["Spark rate source<br/>1 event/sec"]
     SDP["SDP pipeline network-quality-rt (serverless)<br/>stream-static joins + synthetic metrics"]
     JOB["Continuous schedule job (UNPAUSED)<br/>keeps pipeline running"]
+
+    GENJOB --> VOL
+    VOL --> INGP
+    INGP --> BRZ
 
     RATE --> SDP
     AP --> SDP
@@ -53,6 +121,8 @@ flowchart TB
     B1 -.->|deploys| APPV1
     B1 -.->|deploys| SDP
     B1 -.->|deploys| JOB
+    B1 -.->|deploys| INGP
+    B1 -.->|deploys| GENJOB
     B2 -.->|deploys| APPV2
 ```
 
@@ -149,7 +219,7 @@ Key points:
 flowchart LR
     GH["GitHub repo<br/>janewangncs/network-quality-app"]
     subgraph DABS["Declarative Automation Bundles (DABs)"]
-        B1["bundle: network_quality_app<br/>- v1 app (Git-backed)<br/>- v2 SDP pipeline<br/>- v2 continuous schedule job"]
+        B1["bundle: network_quality_app<br/>- v1 app (Git-backed)<br/>- v2 SDP pipeline<br/>- v2 continuous schedule job<br/>- ingest SDP pipeline<br/>- exports generator job"]
         B2["bundle: network_quality_rt<br/>- v3 live app (Git-backed)"]
     end
     APPS["Databricks Apps platform<br/>"]
@@ -167,3 +237,4 @@ Notes:
 
 - Both apps are **Git-backed**: each app declares `git_repository` + `git_source` in its bundle, and deployments are cut from `main` (workspace policy: apps must deploy from Git; one Git-backed app per bundle — hence two bundles).
 - The v1 app is intentionally untouched by v3; v3 layers on top of v1, reusing the v1 dimension tables (APs, schools, incidents).
+- The ingestion pipeline and the exports generator job deploy from the same **bundle 1** (`bundle deploy --target dev`), so the whole ingestion lane is version-controlled with the rest of the stack.

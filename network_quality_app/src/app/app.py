@@ -158,7 +158,9 @@ try:
     c3.metric("Poor / fair samples", f"{kpis['pct_poor_fair']:.1f}%")
     c4.metric("Degraded APs", int(kpis["degraded_aps"]))
 
-    tab_overview, tab_classrooms, tab_aps = st.tabs(["Overview", "Classrooms", "AP Health"])
+    tab_overview, tab_classrooms, tab_aps, tab_ict = st.tabs(
+        ["Overview", "Classrooms", "AP Health", "ICT & Cloud Services"]
+    )
 
     # ------------------------------------------------------------------------
     # Overview tab
@@ -400,6 +402,193 @@ try:
         for col in ["avg_latency_ms", "avg_packet_loss_pct"]:
             display[col] = display[col].map(lambda v: f"{v:.2f}")
         st.dataframe(display, use_container_width=True, hide_index=True)
+
+    # ------------------------------------------------------------------------
+    # ICT & Cloud Services tab (extended scope: M365, Google Workspace,
+    # Nexonius asset lifecycle, ServiceNow ITSM)
+    # ------------------------------------------------------------------------
+    with tab_ict:
+        TEAMS = f"{CATALOG}.m365_raw.raw_m365_teams_activity"
+        OUTLOOK = f"{CATALOG}.m365_raw.raw_m365_outlook_usage"
+        INTUNE = f"{CATALOG}.m365_raw.raw_m365_intune_compliance"
+        CLOUDPC = f"{CATALOG}.m365_raw.raw_m365_cloudpc_performance"
+        ENTRA = f"{CATALOG}.m365_raw.raw_m365_entra_signins"
+        GW_CLASSROOM = f"{CATALOG}.google_workspace_raw.raw_gw_classroom_usage"
+        GW_GMAIL = f"{CATALOG}.google_workspace_raw.raw_gw_gmail_usage"
+        GW_LICENSE = f"{CATALOG}.google_workspace_raw.raw_gw_license_activity"
+        ASSETS = f"{CATALOG}.nexonius_raw.raw_assets"
+        INC = f"{CATALOG}.moe_network_raw.raw_servicenow_incidents_exports"
+        SCHOOL_J = f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = u.school_code"
+
+        # Usage tables carry a date; the asset inventory does not.
+        u_conds = []
+        if schools:
+            u_conds.append(f"s.school_name IN {in_list(schools)}")
+        if date_from:
+            u_conds.append(f"u.date >= {quote(date_from)}")
+        if date_to:
+            u_conds.append(f"u.date <= {quote(date_to)}")
+        U_WHERE = (" WHERE " + " AND ".join(u_conds)) if u_conds else ""
+
+        a_conds = ["u.replacement_due"]
+        if schools:
+            a_conds.append(f"s.school_name IN {in_list(schools)}")
+        A_WHERE = " WHERE " + " AND ".join(a_conds)
+
+        i_conds = []
+        if schools:
+            i_conds.append(f"s.school_name IN {in_list(schools)}")
+        if date_from:
+            i_conds.append(f"TO_DATE(i.opened_at) >= {quote(date_from)}")
+        if date_to:
+            i_conds.append(f"TO_DATE(i.opened_at) <= {quote(date_to)}")
+        I_WHERE = (" WHERE " + " AND ".join(i_conds)) if i_conds else ""
+
+        teams_kpi = run_query(
+            f"SELECT AVG(u.active_users) AS users, AVG(u.avg_call_quality_score) AS qscore "
+            f"FROM {TEAMS} u{SCHOOL_J}{U_WHERE}"
+        ).iloc[0]
+        gw_kpi = run_query(
+            f"SELECT AVG(u.active_classes) AS classes, AVG(u.active_students) AS students "
+            f"FROM {GW_CLASSROOM} u{SCHOOL_J}{U_WHERE}"
+        ).iloc[0]
+        comp_kpi = run_query(
+            f"SELECT 100.0 * AVG(CASE WHEN u.compliance_state = 'compliant' THEN 1.0 ELSE 0.0 END) AS pct "
+            f"FROM {INTUNE} u{SCHOOL_J}{U_WHERE}"
+        ).iloc[0]
+        asset_kpi = run_query(
+            f"SELECT COUNT(1) AS total, SUM(CASE WHEN u.replacement_due THEN 1 ELSE 0 END) AS due "
+            f"FROM {ASSETS} u{SCHOOL_J.replace('u.school_code', 'u.school_code')}"
+        ).iloc[0]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Teams active users / day", f"{teams_kpi['users']:.0f}")
+        k2.metric("Classroom active classes / day", f"{gw_kpi['classes']:.0f}")
+        k3.metric("Device compliance", f"{comp_kpi['pct']:.1f}%")
+        k4.metric("Assets due for refresh", f"{int(asset_kpi['due'])} / {int(asset_kpi['total'])}")
+
+        st.subheader("Platform adoption (M365 + Google Workspace)")
+        adopt_left, adopt_right = st.columns(2)
+        with adopt_left:
+            adopt = run_query(
+                f"SELECT u.date, 'Teams' AS platform, SUM(u.active_users) AS active_users "
+                f"FROM {TEAMS} u{SCHOOL_J}{U_WHERE} GROUP BY u.date "
+                f"UNION ALL "
+                f"SELECT u.date, 'Gmail' AS platform, SUM(u.active_users) AS active_users "
+                f"FROM {GW_GMAIL} u{SCHOOL_J}{U_WHERE} GROUP BY u.date ORDER BY 1"
+            )
+            fig = px.line(adopt, x="date", y="active_users", color="platform", markers=True,
+                          title="Active users per day")
+            st.plotly_chart(fig, use_container_width=True)
+        with adopt_right:
+            cls = run_query(
+                f"SELECT u.date, SUM(u.active_classes) AS active_classes, "
+                f"SUM(u.assignments_submitted) AS submissions "
+                f"FROM {GW_CLASSROOM} u{SCHOOL_J}{U_WHERE} GROUP BY u.date ORDER BY 1"
+            )
+            fig = px.line(cls, x="date", y=["active_classes", "submissions"], markers=True,
+                          title="Google Classroom activity per day")
+            st.plotly_chart(fig, use_container_width=True)
+        lic = run_query(
+            f"SELECT u.date, SUM(u.active_licenses) AS active_licenses, "
+            f"SUM(u.teacher_licenses + u.student_licenses) AS total_licenses "
+            f"FROM {GW_LICENSE} u{SCHOOL_J}{U_WHERE} GROUP BY u.date ORDER BY 1"
+        )
+        lic["utilization_pct"] = 100.0 * lic["active_licenses"] / lic["total_licenses"]
+        fig = px.line(lic, x="date", y="utilization_pct", markers=True,
+                      title="License utilization (% of provisioned)")
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("Device health (Intune) & Cloud PC performance")
+        dh_left, dh_right = st.columns(2)
+        with dh_left:
+            comp_school = run_query(
+                f"SELECT s.school_name, "
+                f"100.0 * AVG(CASE WHEN u.compliance_state = 'compliant' THEN 1.0 ELSE 0.0 END) AS pct_compliant "
+                f"FROM {INTUNE} u{SCHOOL_J}{U_WHERE} GROUP BY s.school_name ORDER BY pct_compliant"
+            )
+            fig = px.bar(comp_school, x="school_name", y="pct_compliant",
+                         title="Device compliance by school (%)")
+            fig.update_xaxes(tickangle=-30)
+            st.plotly_chart(fig, use_container_width=True)
+        with dh_right:
+            cpc = run_query(
+                f"SELECT s.school_name, AVG(u.round_trip_ms) AS avg_rt, "
+                f"AVG(u.sign_in_time_sec) AS avg_signin "
+                f"FROM {CLOUDPC} u{SCHOOL_J}{U_WHERE} GROUP BY s.school_name ORDER BY avg_rt DESC"
+            )
+            fig = px.bar(cpc, x="school_name", y="avg_rt", title="Cloud PC avg round trip by school (ms)")
+            fig.update_xaxes(tickangle=-30)
+            st.plotly_chart(fig, use_container_width=True)
+        os_mix = run_query(
+            f"SELECT u.os_version, "
+            f"100.0 * AVG(CASE WHEN u.compliance_state = 'compliant' THEN 1.0 ELSE 0.0 END) AS pct_compliant, "
+            f"COUNT(1) AS samples "
+            f"FROM {INTUNE} u{SCHOOL_J}{U_WHERE} GROUP BY u.os_version ORDER BY 1"
+        )
+        st.dataframe(os_mix, use_container_width=True, hide_index=True)
+
+        st.subheader("Identity health (Entra ID)")
+        entra_df = run_query(
+            f"SELECT u.date, "
+            f"100.0 * SUM(u.failed_signins) / NULLIF(SUM(u.successful_signins + u.failed_signins), 0) AS pct_fail "
+            f"FROM {ENTRA} u{SCHOOL_J}{U_WHERE} GROUP BY u.date ORDER BY 1"
+        )
+        fig = px.line(entra_df, x="date", y="pct_fail", markers=True,
+                      title="Failed sign-in rate per day (%)")
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("Asset lifecycle (Nexonius)")
+        al_left, al_right = st.columns(2)
+        with al_left:
+            stage_df = run_query(
+                f"SELECT u.lifecycle_stage, COUNT(1) AS assets "
+                f"FROM {ASSETS} u{SCHOOL_J} GROUP BY u.lifecycle_stage"
+            )
+            fig = px.pie(stage_df, names="lifecycle_stage", values="assets", hole=0.4,
+                         title="Assets by lifecycle stage")
+            st.plotly_chart(fig, use_container_width=True)
+        with al_right:
+            refresh_df = run_query(
+                f"SELECT s.school_name, u.asset_id, u.asset_type, u.model, "
+                f"u.lifecycle_stage, u.warranty_end "
+                f"FROM {ASSETS} u{SCHOOL_J}{A_WHERE} "
+                f"ORDER BY u.warranty_end LIMIT 30"
+            )
+            st.caption(f"{len(refresh_df)} assets due for refresh (warranty ended / ending).")
+            st.dataframe(refresh_df, use_container_width=True, hide_index=True)
+
+        st.subheader("Asset-to-incident mapping (ServiceNow)")
+        try:
+            INC_ASSET_J = (
+                f"FROM {INC} i JOIN {ASSETS} a ON a.ap_id = i.ap_id "
+                f"JOIN {CATALOG}.moe_network_raw.raw_schools s ON s.school_code = i.school_code"
+            )
+            inc_kpi = run_query(
+                f"SELECT COUNT(1) AS total, "
+                f"100.0 * SUM(CASE WHEN a.lifecycle_stage != 'active' THEN 1 ELSE 0 END) / COUNT(1) AS pct_aging "
+                f"{INC_ASSET_J}{I_WHERE}"
+            ).iloc[0]
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Incidents (selected range)", int(inc_kpi["total"]))
+            m2.metric("On aging assets", f"{inc_kpi['pct_aging']:.0f}%")
+            m3.metric("Avg resolution (min)", "n/a")
+            res = run_query(
+                f"SELECT AVG(i.resolution_minutes) AS avg_min {INC_ASSET_J}{I_WHERE}"
+            ).iloc[0]
+            if pd.notna(res["avg_min"]):
+                m3.metric("Avg resolution (min)", f"{res['avg_min']:.0f}")
+            recent = run_query(
+                f"SELECT i.incident_id, s.school_name, i.category, i.priority, i.state, "
+                f"i.resolution_minutes, a.asset_id, a.lifecycle_stage, a.warranty_end "
+                f"{INC_ASSET_J}{I_WHERE} ORDER BY i.opened_at DESC LIMIT 15"
+            )
+            st.dataframe(recent, use_container_width=True, hide_index=True)
+            st.caption(
+                "Incidents are enriched with Nexonius asset lifecycle context — "
+                "see how aging hardware drives service-desk demand."
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.caption(f"ServiceNow incident exports not ingested yet: {exc}")
 
 except Exception as exc:  # noqa: BLE001
     st.error(f"Query failed: {exc}")

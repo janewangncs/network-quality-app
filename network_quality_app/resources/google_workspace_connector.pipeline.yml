@@ -1,0 +1,67 @@
+# TEMPLATE - Google Workspace managed connector (Lakeflow Connect, BETA)
+# ------------------------------------------------------------------------
+# Brings Google Workspace audit activity (Workspace, Classroom, Drive and
+# other app usage by teachers and students) into Unity Catalog. A separate
+# managed Gmail connector (same Beta program) covers mailbox messages and
+# labels when email scope is needed.
+#
+# BETA NOTE: a workspace admin must first enable Lakeflow Connect for
+# Google Workspace from the Previews page before the connector can run.
+#
+# TO ACTIVATE:
+#   1. Enable the Google Workspace preview (admin, Previews page).
+#   2. Create a UC connection (Catalog Explorer or CLI) with the Google
+#      service account credentials - see the connector's "Create a
+#      connection" page for the exact connection type and options.
+#   3. Uncomment everything below, add this file to the include list in
+#      databricks.yml, and run: databricks bundle deploy --target dev
+#
+# Source tables (verified against the Google Workspace connector
+# reference): one audit-activity table per Workspace application, all
+# under the default source schema, lw_id primary key, incremental on the
+# time cursor. The connector covers 35 applications; the five below match
+# the POC scope. NOTE: the gmail and drive tables hold AUDIT activity,
+# not mailbox/file contents - use the dedicated Gmail / Drive connectors
+# for content.
+
+# resources:
+#   pipelines:
+#     network_quality_google_workspace:
+#       name: network-quality-google-workspace-${workspace.current_user.domain_friendly_name}
+#       catalog: workspace
+#       schema: google_workspace_raw
+#       ingestion_definition:
+#         connection_name: moe_google_workspace
+#         objects:
+#           - table:
+#               source_schema: default
+#               source_table: classroom
+#               destination_catalog: workspace
+#               destination_schema: google_workspace_raw
+#               destination_table: raw_gw_classroom
+#           - table:
+#               source_schema: default
+#               source_table: gmail
+#               destination_catalog: workspace
+#               destination_schema: google_workspace_raw
+#               destination_table: raw_gw_gmail
+#           - table:
+#               source_schema: default
+#               source_table: admin
+#               destination_catalog: workspace
+#               destination_schema: google_workspace_raw
+#               destination_table: raw_gw_admin
+#           - table:
+#               source_schema: default
+#               source_table: drive
+#               destination_catalog: workspace
+#               destination_schema: google_workspace_raw
+#               destination_table: raw_gw_drive
+#           - table:
+#               source_schema: default
+#               source_table: login
+#               destination_catalog: workspace
+#               destination_schema: google_workspace_raw
+#               destination_table: raw_gw_login
+#       serverless: true
+#       channel: current
