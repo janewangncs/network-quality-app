@@ -52,9 +52,14 @@ def run_query(sql: str) -> pd.DataFrame:
     state = getattr(status.state, "value", status.state)
     if state != "SUCCEEDED":
         raise RuntimeError(f"Statement ended in state {state}.")
+    manifest = response.manifest
+    columns = (
+        [c.name for c in manifest.schema.columns]
+        if manifest and manifest.schema
+        else []
+    )
     result = response.result
-    columns = [c.name for c in result.columns] if result else []
-    rows = [list(r) for r in result.data_array] if result else []
+    rows = [list(r) for r in result.data_array] if result and result.data_array else []
     df = pd.DataFrame(rows, columns=columns)
     for col in df.columns:  # statement results arrive as strings
         numeric = pd.to_numeric(df[col], errors="coerce")
