@@ -1,0 +1,10 @@
+resources:
+  jobs:
+    network_quality_rt_schedule:
+      name: network-quality-rt-continuous-${workspace.current_user.domain_friendly_name}
+      tasks:
+        - task_key: pipeline-task
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.network_quality_rt.id}
+      continuous:
+        pause_status: UNPAUSED

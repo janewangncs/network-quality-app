@@ -1,0 +1,21 @@
+resources:
+  pipelines:
+    network_quality_rt:
+      name: network-quality-rt-${workspace.current_user.domain_friendly_name}
+      catalog: workspace
+      target: moe_network_rt
+
+      libraries:
+        - file:
+            path: ../src/pipelines/network_quality_rt/telemetry_live.py
+
+      root_path: ../src/pipelines/network_quality_rt
+
+      serverless: true
+
+      # Continuous ingestion is driven by the backing continuous schedule
+      # in network_quality_rt_schedule.job.yml, not the legacy
+      # `continuous: true` spec field.
+      continuous: false
+      photon: true
+      channel: current

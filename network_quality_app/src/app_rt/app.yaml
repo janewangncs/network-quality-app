@@ -1,0 +1,12 @@
+command:
+  - streamlit
+  - run
+  - app.py
+
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    value: 'c6cca93f659e8186'
+  - name: DATABRICKS_CATALOG
+    value: 'workspace'
+  - name: DATABRICKS_SCHEMA
+    value: 'moe_network_rt'
