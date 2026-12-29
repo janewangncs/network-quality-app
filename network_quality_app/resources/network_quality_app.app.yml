@@ -3,4 +3,9 @@ resources:
     network_quality_app:
       name: moe-nq-${workspace.current_user.domain_friendly_name}
       description: 'MOE Network Quality Explorer - interactive Streamlit app over the moe_network_raw telemetry tables'
-      source_code_path: ../src/app
+      git_repository:
+        url: https://github.com/janewangncs/network-quality-app
+        provider: gitHub
+      git_source:
+        branch: main
+        source_code_path: src/app

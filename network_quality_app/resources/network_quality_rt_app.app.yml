@@ -1,6 +1,4 @@
-resources:
-  apps:
-    network_quality_rt_app:
-      name: moe-nq-rt-${workspace.current_user.domain_friendly_name}
-      description: MOE Network Quality Explorer v2 - real-time streaming telemetry with auto-refresh
-      source_code_path: ../src/app_rt
+# Moved: the v2 Git-backed app resource now lives in its own bundle at
+# /network_quality_rt/resources/network_quality_rt_app.app.yml
+# (this workspace allows only one Git-backed app per bundle, so the v2 app
+# is deployed from the network_quality_rt bundle in this same repository).

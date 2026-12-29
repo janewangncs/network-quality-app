@@ -1,0 +1,11 @@
+resources:
+  apps:
+    network_quality_rt_app:
+      name: moe-nq-rt-${workspace.current_user.domain_friendly_name}
+      description: MOE Network Quality Explorer v2 - real-time streaming telemetry with auto-refresh
+      git_repository:
+        url: https://github.com/janewangncs/network-quality-app
+        provider: gitHub
+      git_source:
+        branch: main
+        source_code_path: network_quality_app/src/app_rt

@@ -8,7 +8,6 @@ include:
   - resources/network_quality_app.app.yml
   - resources/network_quality_rt.pipeline.yml
   - resources/network_quality_rt_schedule.job.yml
-  - resources/network_quality_rt_app.app.yml
 
 # Variable declarations. These variables are assigned in the dev/prod targets below.
 variables:

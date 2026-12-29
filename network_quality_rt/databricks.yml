@@ -1,0 +1,18 @@
+# Declarative Automation Bundle for the MOE Network Quality v2 real-time app.
+# The v2 streaming pipeline (telemetry_live) and its continuous schedule live
+# in the network_quality_app bundle; this bundle deploys the v2 Git-backed app.
+# (This workspace allows only one Git-backed app per bundle, so the v2 app
+# gets its own bundle in the same repository.)
+bundle:
+  name: network_quality_rt
+  uuid: d4b8f3a2-6c91-4a2e-9b3f-7e8d1c5a9f02
+
+include:
+  - resources/network_quality_rt_app.app.yml
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-40c884b7-886d.cloud.databricks.com
