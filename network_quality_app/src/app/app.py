@@ -32,6 +32,7 @@ INCIDENTS = f"{CATALOG}.{SCHEMA}.raw_service_incidents"
 TEAMS = f"{CATALOG}.m365_raw.raw_m365_teams_activity"
 GW_CLASSROOM = f"{CATALOG}.google_workspace_raw.raw_gw_classroom_usage"
 ASSETS = f"{CATALOG}.nexonius_raw.raw_assets"
+GEO = f"{CATALOG}.{SCHEMA}.school_geo"
 
 JOIN = (
     f"FROM {TELEMETRY} t "
@@ -154,6 +155,13 @@ def suggested_action(samples, incidents, pct, degraded):
     return "No action — continue routine monitoring."
 
 
+def assumptions(points: list[str]) -> None:
+    """Collapsible note listing the assumptions behind a story step."""
+    with st.expander("ℹ️ Assumptions behind these numbers"):
+        for p in points:
+            st.markdown(f"- {p}")
+
+
 # -----------------------------------------------------------------------------
 # Sidebar filters (scope the whole story)
 # -----------------------------------------------------------------------------
@@ -245,9 +253,15 @@ try:
         f"GROUP BY s.school_name, st.site_id, st.location_label "
         f") WHERE pct >= {SPACE_PCT} GROUP BY school_name"
     )
+    geo_df = run_query(
+        f"SELECT s.school_name, CAST(g.lat AS DOUBLE) AS lat, "
+        f"CAST(g.lon AS DOUBLE) AS lon "
+        f"FROM {SCHOOLS} s JOIN {GEO} g ON g.school_code = s.school_code"
+    )
     if not school_df.empty:
         school_df = school_df.merge(inc_by_school, on="school_name", how="left")
         school_df = school_df.merge(scope_df, on="school_name", how="left")
+        school_df = school_df.merge(geo_df, on="school_name", how="left")
         for col in ["incidents", "impact_pts", "affected_spaces"]:
             school_df[col] = school_df[col].fillna(0)
         school_df["status"] = school_df.apply(
@@ -273,9 +287,10 @@ try:
                 axis=1,
             )
 
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
         [
             "1 · Overview",
+            "🗺️ Geography",
             "2 · Location",
             "3 · Service impact",
             "4 · Investigation",
@@ -306,6 +321,20 @@ try:
             st.caption(
                 "Decide which sites need review now — status combines degraded "
                 "school-hours telemetry, degraded APs and reported incidents."
+            )
+            assumptions(
+                [
+                    f"Status is derived, not measured — 🔴 Review now assumes "
+                    f"poor/fair ≥ {REVIEW_PCT:.0f}% of school-hours samples or "
+                    f"≥ 3 degraded APs, or any incident with poor/fair ≥ "
+                    f"{WATCH_PCT:.0f}%; 🟠 Watch assumes poor/fair ≥ "
+                    f"{WATCH_PCT:.0f}%, ≥ 2 degraded APs or any incident.",
+                    "Quality ratings (poor / fair) come from latency and loss "
+                    "thresholds applied upstream — not recomputed in this app.",
+                    "Only school-hours samples on school days (weekdays "
+                    "07:00–17:00) count; nights, weekends and holidays are "
+                    "excluded by design.",
+                ]
             )
 
             left, right = st.columns([3, 2])
@@ -346,13 +375,152 @@ try:
             st.dataframe(affected, use_container_width=True, hide_index=True)
 
         # --------------------------------------------------------------------
-        # Step 2 · Location — Where is the issue?
+        # Geography — map view of Step 2 (where is the issue?)
         # --------------------------------------------------------------------
         with tab2:
+            st.subheader("🗺️ Geography — Where are the problem areas?")
+            st.caption(
+                "School-hours network quality by school on a Singapore map — the "
+                "map view of Step 2. Bubble colour shows the selected metric's "
+                "status, bubble size the severity; the zone strip below ranks "
+                "zones so the worst geographic cluster stands out."
+            )
+            metric = st.radio(
+                "Map metric",
+                ["Poor-fair %", "Avg latency", "Incidents (period)"],
+                horizontal=True,
+                key="geo-metric",
+            )
+            assumptions(
+                [
+                    "School coordinates come from the school_geo lookup — "
+                    "region-plausible synthetic positions, not surveyed addresses.",
+                    "Poor-fair % uses the batch thresholds from Step 1 "
+                    f"(Review ≥ {REVIEW_PCT:.0f}%, Watch ≥ {WATCH_PCT:.0f}%).",
+                    "Latency status uses ≥ 40 ms (Watch) and ≥ 60 ms (Review); "
+                    "incidents are those opened in the selected period.",
+                    "The zone strip aggregates only schools in the current "
+                    "selection (sidebar filters and date range).",
+                ]
+            )
+
+            mapped = school_df[school_df["lat"].notna()].copy()
+            if mapped.empty:
+                st.caption("No mapped schools in the current selection.")
+            else:
+                if metric == "Poor-fair %":
+                    mapped["map_status"] = mapped["pct_poor_fair"].map(
+                        lambda v: "🔴 Review" if v >= REVIEW_PCT
+                        else ("🟠 Watch" if v >= WATCH_PCT else "🟢 OK")
+                    )
+                    mapped["severity"] = mapped["pct_poor_fair"].clip(lower=1.0)
+                elif metric == "Avg latency":
+                    mapped["map_status"] = mapped["avg_latency_ms"].map(
+                        lambda v: "🔴 Review" if v >= 60
+                        else ("🟠 Watch" if v >= 40 else "🟢 OK")
+                    )
+                    mapped["severity"] = mapped["avg_latency_ms"].clip(lower=5.0)
+                else:
+                    mapped["map_status"] = mapped["incidents"].map(
+                        lambda v: "🔴 Review" if v >= 3
+                        else ("🟠 Watch" if v >= 1 else "🟢 OK")
+                    )
+                    mapped["severity"] = mapped["incidents"] + 1.0
+
+                map_kwargs = dict(
+                    lat="lat",
+                    lon="lon",
+                    color="map_status",
+                    size="severity",
+                    size_max=26,
+                    zoom=10.5,
+                    center={"lat": 1.33, "lon": 103.85},
+                    hover_name="school_name",
+                    hover_data={
+                        "lat": False,
+                        "lon": False,
+                        "severity": False,
+                        "map_status": False,
+                        "cluster_zone": True,
+                        "avg_latency_ms": ":.1f",
+                        "avg_packet_loss_pct": ":.2f",
+                        "pct_poor_fair": ":.1f",
+                        "degraded_aps": True,
+                        "incidents": True,
+                    },
+                    category_orders={"map_status": ["🔴 Review", "🟠 Watch", "🟢 OK"]},
+                    color_discrete_map={
+                        "🔴 Review": "#d62728",
+                        "🟠 Watch": "#ff9f1c",
+                        "🟢 OK": "#2ca02c",
+                    },
+                    title=(
+                        f"School-hours network quality by school — {metric} "
+                        f"(selected period)"
+                    ),
+                )
+                if hasattr(px, "scatter_map"):  # plotly ≥ 5.24
+                    fig = px.scatter_map(
+                        mapped, map_style="open-street-map", **map_kwargs
+                    )
+                else:
+                    fig = px.scatter_mapbox(
+                        mapped, mapbox_style="open-street-map", **map_kwargs
+                    )
+                st.plotly_chart(fig, use_container_width=True)
+
+                zone_df = (
+                    mapped.groupby("cluster_zone")
+                    .agg(
+                        schools=("school_name", "nunique"),
+                        avg_latency_ms=("avg_latency_ms", "mean"),
+                        avg_packet_loss_pct=("avg_packet_loss_pct", "mean"),
+                        pct_poor_fair=("pct_poor_fair", "mean"),
+                        degraded_aps=("degraded_aps", "sum"),
+                        incidents=("incidents", "sum"),
+                    )
+                    .reset_index()
+                    .sort_values("pct_poor_fair", ascending=False)
+                )
+                st.markdown(
+                    "**Zone summary — worst zone first (over the current selection)**"
+                )
+                zcols = st.columns(len(zone_df))
+                for zcol, (_, z) in zip(zcols, zone_df.iterrows()):
+                    with zcol:
+                        st.metric(
+                            z["cluster_zone"],
+                            f"{z['pct_poor_fair']:.0f}% poor/fair",
+                            delta=int(z["incidents"]),
+                            delta_color="inverse",
+                        )
+                        st.caption(
+                            f"{int(z['schools'])} school(s) · "
+                            f"{z['avg_latency_ms']:.1f} ms · "
+                            f"{int(z['degraded_aps'])} degraded APs · "
+                            "delta = incidents in period"
+                        )
+                st.dataframe(zone_df, use_container_width=True, hide_index=True)
+
+        # --------------------------------------------------------------------
+        # Step 2 · Location — Where is the issue?
+        # --------------------------------------------------------------------
+        with tab3:
             st.subheader("Step 2 · Location — Where is the issue?")
             st.caption(
                 "Assign investigation to the appropriate network team — select a site "
                 "to see its status, trend, spaces and data freshness."
+            )
+            assumptions(
+                [
+                    f"Status uses the same thresholds as Step 1 (Review ≥ "
+                    f"{REVIEW_PCT:.0f}% poor/fair, Watch ≥ {WATCH_PCT:.0f}%).",
+                    f"A space counts as affected when its poor/fair share "
+                    f"reaches {SPACE_PCT:.0f}% — spaces just below the threshold "
+                    "are not flagged.",
+                    "Hourly trends average school-hours samples only; hours "
+                    "with few samples can dominate the line.",
+                ]
             )
 
             loc_display = school_df[
@@ -435,12 +603,22 @@ try:
         # --------------------------------------------------------------------
         # Step 3 · Service impact — What may be affected?
         # --------------------------------------------------------------------
-        with tab3:
+        with tab4:
             st.subheader("Step 3 · Service impact — What may be affected?")
             st.caption(
                 "Aggregate platform usage shows potential exposure — it does not "
                 "prove users experienced a network problem. Usage is a delayed daily "
                 "aggregate; telemetry is current."
+            )
+            assumptions(
+                [
+                    "Usage (Teams / Classroom) is a daily school-level aggregate "
+                    "— treated as potential exposure, not confirmed user impact.",
+                    "Usage refreshes daily, so it can lag telemetry and "
+                    "incidents; incident-day usage may not be present yet.",
+                    "The scatter assumes usage scale and incident counts are "
+                    "comparable across sites over the selected period.",
+                ]
             )
 
             if inc_df.empty:
@@ -518,8 +696,19 @@ try:
         # --------------------------------------------------------------------
         # Step 4 · Investigation — What changed at the same time?
         # --------------------------------------------------------------------
-        with tab4:
+        with tab5:
             st.subheader("Step 4 · Investigation — What changed at the same time?")
+            assumptions(
+                [
+                    "'During' approximates the incident as the school-day hours "
+                    "between opened and resolved; time outside school hours is "
+                    "not covered by the telemetry.",
+                    "The baseline assumes the rest of the selected period at "
+                    "the same space represents 'normal'.",
+                    "Overlapping signals suggest what to test — they do not "
+                    "prove the network caused the service issue.",
+                ]
+            )
             if inc_df.empty:
                 st.caption("No incidents to investigate in the selected period.")
             else:
@@ -632,13 +821,24 @@ try:
         # --------------------------------------------------------------------
         # Step 5 · Priority — Where do we act first?
         # --------------------------------------------------------------------
-        with tab5:
+        with tab6:
             st.subheader("Step 5 · Priority — Where do we act first?")
             st.caption(
                 "Ranked work queue over the current selection (all telemetry is "
                 "school-hours samples — the timing factor). An operations lead may "
                 "override the ranking when context requires it. Missing telemetry "
                 "stays unknown — never read as healthy or as a confirmed outage."
+            )
+            assumptions(
+                [
+                    "Priority score = 3 × impact points + 0.5 × poor/fair % + "
+                    "5 × degraded APs + 0.3 × avg clients (capped at 30) — the "
+                    "weights are heuristics, not fitted to outcomes.",
+                    "Impact points assume P1 = 3, P2 = 2, all other priorities "
+                    "= 1.",
+                    "The ranking is advisory and can be overridden by an "
+                    "operations lead.",
+                ]
             )
             queue = school_df[school_df["status"] != "🟢 OK"].copy()
             if queue.empty:
@@ -689,11 +889,23 @@ try:
         # --------------------------------------------------------------------
         # Step 6 · Outcome — Did the action help?
         # --------------------------------------------------------------------
-        with tab6:
+        with tab7:
             st.subheader("Step 6 · Outcome — Did the action help?")
             st.caption(
                 "Compare agreed measures before and after remediation — then close, "
                 "continue monitoring or escalate."
+            )
+            assumptions(
+                [
+                    "'Before / during / after' assumes the school-day hours "
+                    "before the incident opened and after it resolved are a "
+                    "fair comparison.",
+                    "Availability assumes a sample is available when it has "
+                    "no disconnects and no DNS failures — loss or latency "
+                    "alone does not count as unavailable.",
+                    "Incidents opening or resolving outside school hours are "
+                    "approximated to the nearest covered hours.",
+                ]
             )
             if inc_df.empty:
                 st.caption("No resolved incidents in the selected period.")
