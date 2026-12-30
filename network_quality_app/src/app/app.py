@@ -124,6 +124,42 @@ def build_inc_where(schools, zones, date_from, date_to) -> str:
     return (" WHERE " + " AND ".join(conds)) if conds else ""
 
 
+def sanitize_map_traces(fig):
+    """Replace array-valued map-trace properties with plain Python lists.
+
+    Some plotly/streamlit combinations leave narwhals Series objects in
+    px map traces; st.plotly_chart then rejects the figure with
+    "Invalid value of type 'narwhals.stable.v1.Series'" (e.g. for
+    scattermap.marker.size). Plain lists pass every renderer untouched.
+    """
+    import numbers
+
+    def as_list(value, convert=None):
+        if value is None or isinstance(value, (str, numbers.Number)):
+            return None  # scalar or absent — nothing to sanitise
+        if convert:
+            return [convert(v) for v in value]
+        return [v for v in value]
+
+    for trace in fig.data:
+        lat = as_list(trace.lat, float)
+        if lat is not None:
+            trace.lat = lat
+        lon = as_list(trace.lon, float)
+        if lon is not None:
+            trace.lon = lon
+        text = as_list(trace.text, str)
+        if text is not None:
+            trace.text = text
+        customdata = as_list(trace.customdata)
+        if customdata is not None:
+            trace.customdata = [[v for v in row] for row in customdata]
+        size = as_list(trace.marker.size, float)
+        if size is not None:
+            trace.marker.size = size
+    return fig
+
+
 def site_status(pct, degraded, incidents):
     """Operational status of a site (Steps 1-2 of the story)."""
     if pct >= REVIEW_PCT or degraded >= 3 or (incidents > 0 and pct >= WATCH_PCT):
@@ -467,6 +503,10 @@ try:
                     fig = px.scatter_mapbox(
                         mapped, mapbox_style="open-street-map", **map_kwargs
                     )
+                # Some plotly/streamlit combinations leave narwhals Series
+                # objects in map traces, which st.plotly_chart rejects —
+                # replace every array property with a plain Python list.
+                fig = sanitize_map_traces(fig)
                 st.plotly_chart(fig, use_container_width=True)
 
                 zone_df = (
