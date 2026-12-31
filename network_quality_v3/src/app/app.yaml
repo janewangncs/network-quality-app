@@ -1,0 +1,7 @@
+command:
+  - sh
+  - -c
+  - uvicorn app:app --host 0.0.0.0 --port $DATABRICKS_APP_PORT
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    value: c6cca93f659e8186

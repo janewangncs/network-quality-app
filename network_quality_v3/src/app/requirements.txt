@@ -1,0 +1,3 @@
+databricks-sdk
+fastapi
+uvicorn[standard]

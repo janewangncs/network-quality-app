@@ -1,0 +1,17 @@
+# Declarative Automation Bundle for the MOE Network Quality v3 React app
+# (NetVision NOC dashboard over live telemetry). This workspace allows only
+# one Git-backed app per bundle, so the v3 app gets its own bundle in the
+# same repository.
+bundle:
+  name: network_quality_v3
+  uuid: 8e5d2a91-6f43-4c7b-9a0d-5c81f2e4b731
+
+include:
+  - resources/network_quality_v3_app.app.yml
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-40c884b7-886d.cloud.databricks.com
