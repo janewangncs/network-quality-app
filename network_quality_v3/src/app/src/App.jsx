@@ -41,7 +41,7 @@ const SEV_BADGE = {
 const SEV_RANK = { Critical: 0, Degraded: 1, Healthy: 2 };
 const STATUS_STYLE = {
   Active: 'text-rose-300',
-  Escalated to Zone IT: 'text-amber-300',
+  'Escalated to Zone IT': 'text-amber-300',
   Acknowledged: 'text-cyan-300',
   Investigating: 'text-cyan-300',
   Operational: 'text-emerald-300',
@@ -254,7 +254,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2.5 mr-auto">
               <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-                <Radio className="w-4.5 h-4.5 text-white" />
+                <Radio className="w-5 h-5 text-white" />
               </div>
               <div>
                 <h1 className="text-base font-bold text-white leading-tight tracking-tight">MOE Singapore NetVision</h1>
