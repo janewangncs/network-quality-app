@@ -11,6 +11,7 @@ network telemetry from Unity Catalog:
 """
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI
@@ -33,9 +34,15 @@ app = FastAPI(title="MOE NetVision v3")
 
 def q(sql):
     resp = w.statement_execution.execute_statement(
-        statement=sql, warehouse_id=WAREHOUSE_ID, wait_timeout="120s"
+        statement=sql, warehouse_id=WAREHOUSE_ID, wait_timeout="50s"
     )
     state = getattr(resp.status.state, "value", resp.status.state)
+    # Keep polling past the 50s server-side wait cap (max allowed wait_timeout).
+    deadline = time.monotonic() + 120
+    while state in ("PENDING", "RUNNING") and time.monotonic() < deadline:
+        time.sleep(2)
+        resp = w.statement_execution.get_statement(resp.statement_id)
+        state = getattr(resp.status.state, "value", resp.status.state)
     if state != "SUCCEEDED":
         raise RuntimeError(f"Query failed with state {state}")
     cols = [c.name for c in resp.manifest.schema.columns]
